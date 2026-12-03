@@ -1,0 +1,3 @@
+tags:
+  phoenix-e2e:
+    # Butuh stack lokal; lihat test/e2e/phoenix_transport_e2e_test.dart
