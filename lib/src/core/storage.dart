@@ -36,6 +36,16 @@ class Storage {
   bool isSyncEnabled;
   bool isSyncEventEnabled;
   bool isRealtimeManuallyClosed;
+
+  /// `realtime_transport` dari `/sdk/config`: `mqtt` (default), `both`, atau
+  /// `phoenix`. Nilai lain/kosong dianggap `mqtt`.
+  String realtimeTransport;
+
+  /// `realtime_url` dari `/sdk/config`: alamat dasar gateway Phoenix.
+  String realtimeUrl;
+
+  /// Opt-out dari aplikasi: `false` memaksa MQTT walau server meminta Phoenix.
+  bool enableRealtimeGateway;
   Json? configExtras;
   Set<QChatRoom> rooms;
 
@@ -71,6 +81,9 @@ class Storage {
     this.isRealtimeEnabled = true,
     this.isRealtimeCheckEnabled = false,
     this.isRealtimeManuallyClosed = false,
+    this.realtimeTransport = 'mqtt',
+    this.realtimeUrl = '',
+    this.enableRealtimeGateway = true,
     this.isSyncEnabled = true,
     this.isSyncEventEnabled = false,
     this.logLevel = QLogLevel.debug,

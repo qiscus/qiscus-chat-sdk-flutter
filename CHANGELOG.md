@@ -1,3 +1,25 @@
+# Unreleased
+
+- add opt-in qismo-realtime (Phoenix Channels) transport. `/sdk/config` may
+  now return `realtime_transport` (`mqtt` | `both` | `phoenix`) and
+  `realtime_url`. A missing or unknown value means `mqtt`: behaviour is
+  unchanged, no realtime token is requested and Phoenix is never connected.
+  `both` keeps MQTT and Phoenix connected at the same time (messages are
+  deduplicated by id, other events by topic and payload); `phoenix` connects
+  Phoenix only. The gateway events `transport_changed` (reloads `/config` and
+  switches `mqtt` <-> `both` <-> `phoenix` without restart), `resync` (REST
+  sync after a random jitter) and `room_left` are handled, and the socket
+  reconnects with exponential backoff (1s, x2, 30s cap) and a fresh token.
+  The Phoenix client is a small hand written V2 serializer on `dart:io`
+  `WebSocket`: no new dependency and no SDK constraint change
+- `phoenix` mode does not support presence, custom events or channel rooms
+  (not offered by the gateway): `publishOnlinePresence`,
+  `subscribeUserOnlinePresence`, `publishCustomEvent` and
+  `subscribeCustomEvent` are ignored there. `onConnected()`,
+  `onDisconnected()` and `onReconnecting()` follow the active transport
+- `setupWithCustomServer(enableRealtimeGateway: false)` keeps MQTT even when
+  the server asks for Phoenix; `QiscusSDK.realtimeMode` shows the mode in use
+
 # 2.3.1
 
 - fix messages missed by realtime (MQTT) still never being fetched by sync

@@ -12,6 +12,7 @@ import 'package:mqtt_client/mqtt_client.dart';
 import 'app_config/app_config.dart';
 import 'app_lifecycle.dart';
 import 'core.dart';
+import 'core/phoenix.dart';
 import 'domain/commons.dart';
 import 'domain/message/message-model.dart';
 import 'domain/qiscus.dart';
@@ -62,6 +63,186 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   late final Dio _dio = getDio.run(Tuple2(_storage, _logger));
   late final MqttClient _mqtt = _createMqtt();
   late final MqttConnectionTracker _mqttTracker = MqttConnectionTracker(_mqtt);
+
+  // ---- transport Phoenix (qismo-realtime), opt-in lewat `/sdk/config` ------
+  //
+  // Selama `realtime_transport` kosong/`mqtt` (default) tidak ada satu pun
+  // baris di bagian ini yang berjalan: klien Phoenix tidak pernah dibuat,
+  // tidak ada request token, dan jalur MQTT tidak berubah.
+
+  PhoenixRealtimeClient? _phoenixClient;
+  PhoenixTransport _phoenixTransport = const WebSocketPhoenixTransport();
+  Random? _phoenixRandom;
+  Duration _phoenixHeartbeat = const Duration(seconds: 30);
+  Duration Function() _configReloadDelay =
+      () => Duration(milliseconds: Random().nextInt(5000));
+  Timer? _configReloadTimer;
+
+  /// Room yang sedang dibuka aplikasi (`subscribeChatRoom`). Dipakai untuk
+  /// memasang ulang subscription saat transport berpindah.
+  final _openRooms = <int, QChatRoom>{};
+  final _unsupportedWarned = <String>{};
+
+  /// Hanya untuk test: ganti transport WebSocket Phoenix dan waktu tunggu.
+  /// Harus dipanggil sebelum klien Phoenix pertama dibuat.
+  void debugConfigureRealtime({
+    PhoenixTransport? transport,
+    Random? random,
+    Duration? heartbeat,
+    Duration Function()? configReloadDelay,
+  }) {
+    if (transport != null) _phoenixTransport = transport;
+    if (random != null) _phoenixRandom = random;
+    if (heartbeat != null) _phoenixHeartbeat = heartbeat;
+    if (configReloadDelay != null) _configReloadDelay = configReloadDelay;
+  }
+
+  /// Transport realtime yang sedang dipakai, hasil `/sdk/config`. `mqtt`
+  /// bila field tidak ada, tidak dikenal, `realtime_url` kosong, atau
+  /// `enableRealtimeGateway: false` pada [setupWithCustomServer].
+  RealtimeMode get realtimeMode {
+    if (!_storage.enableRealtimeGateway) return RealtimeMode.mqtt;
+    if (_storage.realtimeUrl.isEmpty) return RealtimeMode.mqtt;
+    return parseRealtimeMode(_storage.realtimeTransport);
+  }
+
+  RealtimeMode get _realtimeMode => realtimeMode;
+
+  PhoenixRealtimeClient get _phoenix => _phoenixClient ??= _createPhoenix();
+
+  PhoenixRealtimeClient _createPhoenix() {
+    final client = PhoenixRealtimeClient(
+      url: () => _storage.realtimeUrl,
+      fetchSocketToken: () => _fetchRealtimeToken('realtime_token'),
+      fetchRoomToken: (roomId) =>
+          _fetchRealtimeToken('realtime_room_token', roomId: roomId),
+      transport: _phoenixTransport,
+      random: _phoenixRandom,
+      heartbeatInterval: _phoenixHeartbeat,
+      log: _logger.log,
+    );
+    client.updates.listen(phoenixUpdates$.add);
+    client.onResync.listen((_) => _syncAfterGatewayResync());
+    client.onTransportChanged.listen((_) => _scheduleRealtimeConfigReload());
+    client.onTokenNotFound.listen((_) => _scheduleRealtimeConfigReload());
+    client.onRoomLeft.listen(_openRooms.remove);
+    isPhoenixActive = () => client.running;
+    isPhoenixConnected = () => client.connected;
+    return client;
+  }
+
+  /// Token socket/room dari sdk-api. Gagal (mis. 403 setelah token user
+  /// direset) dilempar sebagai [PhoenixTokenException]; klien Phoenix lalu
+  /// mundur dengan backoff, tidak pernah crash.
+  Future<String?> _fetchRealtimeToken(String path, {int? roomId}) async {
+    try {
+      final response = await _dio.get<Object?>(
+        path,
+        queryParameters: roomId == null ? null : {'room_id': roomId},
+      );
+      final data = response.data;
+      final results = data is Map ? data['results'] : null;
+      final token = results is Map ? results['token'] : null;
+      return token is String ? token : null;
+    } on DioException catch (error) {
+      throw PhoenixTokenException(
+        error.message ?? 'request failed',
+        statusCode: error.response?.statusCode,
+      );
+    }
+  }
+
+  void _warnUnsupported(String feature) {
+    if (!_unsupportedWarned.add(feature)) return;
+    _logger.log('QRealtime(phoenix) -> $feature is not supported by the '
+        'realtime gateway; ignored');
+  }
+
+  /// Gateway tidak pernah memutar ulang event: setelah join dan setelah
+  /// `resync` ambil pesan yang terlewat lewat REST. Pesan yang sudah diterima
+  /// dibuang oleh dedupe id.
+  void _syncAfterGatewayResync() {
+    if (!_storage.isLogin) return;
+    synchronize();
+    if (_storage.isSyncEventEnabled) synchronizeEvent();
+  }
+
+  /// Setelah `transport_changed` (atau 404 pada token) tunggu 0..5 dtk supaya
+  /// semua klien tidak menembak API bersamaan, lalu baca ulang config.
+  void _scheduleRealtimeConfigReload([int attempt = 0]) {
+    if (!_storage.isLogin || _configReloadTimer != null) return;
+    final delay = attempt == 0 ? _configReloadDelay() : Duration(seconds: 5 * attempt);
+    _configReloadTimer = Timer(delay, () {
+      _configReloadTimer = null;
+      _reloadRealtimeConfig(attempt).ignore();
+    });
+  }
+
+  Future<void> _reloadRealtimeConfig(int attempt) async {
+    if (!_storage.isLogin) return;
+    final previous = _realtimeMode;
+    try {
+      await _loadAppConfig();
+    } catch (error, stackTrace) {
+      realtimeErrors$.add(
+        QError('Cannot reload app config: $error', stackTrace),
+      );
+      if (attempt < 3) _scheduleRealtimeConfigReload(attempt + 1);
+      return;
+    }
+    if (!_storage.isLogin) return;
+    _switchRealtime(previous, _realtimeMode);
+  }
+
+  Future<void> _loadAppConfig() {
+    return appConfigUseCase
+        .run(_dio)
+        .map((s) => s.run(_storage))
+        .map((it) => _storage = it.second)
+        .runOrThrow();
+  }
+
+  /// Pindah transport saat berjalan (`mqtt` <-> `both` <-> `phoenix`).
+  void _switchRealtime(RealtimeMode previous, RealtimeMode next) {
+    if (previous == next || !_storage.isLogin) return;
+    _logger.log('QRealtime -> switch transport $previous -> $next');
+    final closed = _storage.isRealtimeManuallyClosed;
+
+    if (next == RealtimeMode.mqtt) {
+      _phoenixClient?.stop();
+      if (previous == RealtimeMode.phoenix && !closed) _reopenMqtt().ignore();
+      // Ada jeda tanpa penerima aktif: minta sync.
+      _syncAfterGatewayResync();
+      return;
+    }
+
+    if (!closed) {
+      _phoenix.start();
+      for (final roomId in _openRooms.keys) {
+        _phoenix.joinRoom(roomId);
+      }
+    }
+    if (next == RealtimeMode.both && previous == RealtimeMode.phoenix) {
+      if (!closed) _reopenMqtt().ignore();
+    } else if (next == RealtimeMode.phoenix) {
+      // MQTT dilepas; Phoenix menerima semuanya.
+      _roomTopicSubs.clear();
+      _mqtt.disconnect();
+    }
+  }
+
+  /// Sambung ulang MQTT (setelah mode `phoenix`) beserta topic user dan room
+  /// yang sedang dibuka.
+  Future<void> _reopenMqtt() async {
+    _roomTopicSubs.clear();
+    await _connectMqtt();
+    for (final room in _openRooms.values.toList()) {
+      final participants = room.participants.map((it) => it.id).toSet();
+      await _doOnConnected(() {
+        _roomTopicSubs.add(room.id, room.uniqueId, participants);
+      });
+    }
+  }
 
   MqttClient _createMqtt() {
     final mqtt = getMqttClient(_storage);
@@ -115,8 +296,25 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   Stream<MqttConnectionState?> _connection$() async* {
     yield* Stream.periodic(
       const Duration(milliseconds: 300),
-      (_) => _mqtt.connectionStatus?.state,
+      (_) => _realtimeConnectionState(),
     ).distinct();
+  }
+
+  /// Status koneksi untuk `onConnected()`/`onDisconnected()`/
+  /// `onReconnecting()`. Pada mode `mqtt` persis status MQTT; pada `both`
+  /// tersambung bila salah satu tersambung; pada `phoenix` mengikuti socket
+  /// Phoenix.
+  MqttConnectionState? _realtimeConnectionState() {
+    final mode = _realtimeMode;
+    if (mode == RealtimeMode.mqtt) return _mqtt.connectionStatus?.state;
+    final phoenix = _phoenixClient;
+    if (phoenix != null && phoenix.connected) {
+      return MqttConnectionState.connected;
+    }
+    if (mode == RealtimeMode.both) return _mqtt.connectionStatus?.state;
+    return phoenix != null && phoenix.running && phoenix.hasConnected
+        ? MqttConnectionState.disconnecting
+        : MqttConnectionState.disconnected;
   }
 
   Stream<void> get _mqttDisconnected =>
@@ -175,6 +373,10 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
     _appResume.detach();
     _roomTopicSubs.clear();
     _storage.clear();
+    _configReloadTimer?.cancel();
+    _configReloadTimer = null;
+    _phoenixClient?.stop();
+    _openRooms.clear();
     _mqtt.disconnect();
   }
 
@@ -505,6 +707,9 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
     required int roomId,
     required Json payload,
   }) async {
+    if (_realtimeMode == RealtimeMode.phoenix) {
+      return _warnUnsupported('custom events');
+    }
     await _doOnConnected(() {
       publishCustomEventImpl(roomId, payload).run(_mqtt).runOrThrow();
     });
@@ -513,6 +718,9 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   Future<void> publishOnlinePresence({
     required bool isOnline,
   }) async {
+    if (_realtimeMode == RealtimeMode.phoenix) {
+      return _warnUnsupported('presence');
+    }
     await _doOnConnected(() {
       publishOnlinePresenceImpl(isOnline).run(_deps).runOrThrow();
     });
@@ -522,6 +730,13 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
     required int roomId,
     bool? isTyping = true,
   }) async {
+    final mode = _realtimeMode;
+    if (mode != RealtimeMode.mqtt) {
+      // Typing lewat room channel Phoenix; pada `both` juga lewat MQTT supaya
+      // klien lama yang hanya MQTT tetap melihatnya.
+      _phoenixClient?.publishTyping(roomId, isTyping == true);
+      if (mode == RealtimeMode.phoenix) return;
+    }
     await _doOnConnected(() {
       publishUserTypingImpl(roomId: roomId, isTyping: isTyping)
           .run(_deps)
@@ -716,6 +931,13 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   }
 
   void _reconnectRealtimeOnResume() {
+    final mode = _realtimeMode;
+    if (mode != RealtimeMode.mqtt) {
+      // Socket Phoenix sering sudah mati setelah background: coba sekarang
+      // dengan token baru alih-alih menunggu sisa backoff.
+      if (!_storage.isRealtimeManuallyClosed) _phoenix.reconnectNow();
+      if (mode == RealtimeMode.phoenix) return;
+    }
     if (!_storage.isRealtimeEnabled || _storage.isRealtimeManuallyClosed) {
       return;
     }
@@ -754,21 +976,24 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
     String brokerLbUrl = defaultBrokerLbUrl,
     int syncInterval = defaultSyncInterval,
     int syncIntervalWhenConnected = defaultSyncIntervalWhenConnected,
+
+    /// `false` mengabaikan `realtime_transport` dari server dan tetap MQTT.
+    bool enableRealtimeGateway = true,
   }) async {
     _storage.appId = appId;
+    _storage.enableRealtimeGateway = enableRealtimeGateway;
     _storage.baseUrl = baseUrl;
     _storage.brokerUrl = brokerUrl;
     _storage.brokerLbUrl = brokerLbUrl;
     _storage.syncInterval = syncInterval.milliseconds;
     _storage.syncIntervalWhenConnected = syncIntervalWhenConnected.milliseconds;
 
+    final previousMode = _realtimeMode;
     try {
-      await appConfigUseCase
-          .run(_dio)
-          .map((s) => s.run(_storage))
-          .map((it) => _storage = it.second)
-          .runOrThrow();
+      await _loadAppConfig();
     } catch (_) {}
+    // Setup ulang setelah login bisa mengubah transport.
+    if (_storage.isLogin) _switchRealtime(previousMode, _realtimeMode);
   }
 
   Future<QAccount> setUser({
@@ -862,6 +1087,9 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   static const _connectedTimeout = Duration(seconds: 10);
 
   Future<void> _doOnConnected(void Function() cb) async {
+    // Semua aksi di sini adalah aksi MQTT; pada mode `phoenix` MQTT tidak
+    // disambungkan, jadi jangan menunggunya (dan jangan melapor timeout).
+    if (_realtimeMode == RealtimeMode.phoenix) return;
     try {
       await _connected().timeout(_connectedTimeout).then((_) {
         if (_mqttIsConnected) {
@@ -885,6 +1113,13 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   }
 
   Future<void> _connectMqtt() async {
+    final mode = _realtimeMode;
+    if (mode != RealtimeMode.mqtt) {
+      // `enable_realtime` bisa false dari server pada mode phoenix; itu hanya
+      // berlaku untuk MQTT, bukan untuk gateway.
+      if (!_storage.isRealtimeManuallyClosed) _phoenix.start();
+      if (mode == RealtimeMode.phoenix) return;
+    }
     if (_storage.isRealtimeEnabled) {
       initializeMqttUpdates();
       _mqttTracker.install(); // sebelum connect: callback di-snapshot
@@ -903,6 +1138,12 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   }
 
   void subscribeChatRoom(QChatRoom room) async {
+    _openRooms[room.id] = room;
+    final mode = _realtimeMode;
+    if (mode != RealtimeMode.mqtt) {
+      _phoenix.joinRoom(room.id);
+      if (mode == RealtimeMode.phoenix) return;
+    }
     var participants = room.participants.map((it) => it.id).toSet();
     await _doOnConnected(() {
       _roomTopicSubs.add(room.id, room.uniqueId, participants);
@@ -910,6 +1151,8 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   }
 
   void unsubscribeChatRoom(QChatRoom room) {
+    _openRooms.remove(room.id);
+    _phoenixClient?.leaveRoom(room.id);
     _doOnConnected(() => _roomTopicSubs.remove(room.id)).ignore();
   }
 
@@ -958,6 +1201,10 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   Stream<Json> subscribeCustomEvent({
     required int roomId,
   }) async* {
+    if (_realtimeMode == RealtimeMode.phoenix) {
+      _warnUnsupported('custom events');
+      return;
+    }
     var controller = StreamController<Json>();
     await _doOnConnected(() {
       var topic = TopicBuilder.customEvent(roomId);
@@ -980,6 +1227,9 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   }
 
   void subscribeUserOnlinePresence(String userId) {
+    if (_realtimeMode == RealtimeMode.phoenix) {
+      return _warnUnsupported('presence');
+    }
     _doOnConnected(() {
       mqttSubscribeTopic(TopicBuilder.presence(userId)).run(_mqtt).runOrThrow();
     }).ignore();
@@ -1145,7 +1395,8 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
 
     try {
       storage.isRealtimeManuallyClosed = true;
-      _mqtt.disconnect();
+      _phoenixClient?.stop();
+      if (_realtimeMode != RealtimeMode.phoenix) _mqtt.disconnect();
       return true;
     } catch (_) {
       return false;
@@ -1159,6 +1410,11 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
 
     try {
       storage.isRealtimeManuallyClosed = false;
+      final mode = _realtimeMode;
+      if (mode != RealtimeMode.mqtt) {
+        _phoenix.start();
+        if (mode == RealtimeMode.phoenix) return true;
+      }
       initializeMqttUpdates();
       await _mqtt.connect().timeout(const Duration(seconds: 1));
       return true;

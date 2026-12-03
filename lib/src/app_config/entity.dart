@@ -7,6 +7,11 @@ Option<T> optionFromJson<T extends Object?>(T json) {
   return Option<T>.fromNullable(json);
 }
 
+/// Hanya `both` dan `phoenix` yang dikenal; sisanya (hilang, `mqtt`, nilai
+/// asing) menjadi `mqtt`.
+String parseRealtimeTransport(Object? value) =>
+    value == 'both' || value == 'phoenix' ? value as String : 'mqtt';
+
 class AppConfig {
   final Option<String> baseUrl;
   final Option<String> brokerLbUrl;
@@ -20,6 +25,11 @@ class AppConfig {
   final Option<bool> enableSync;
   final Option<bool> enableSyncEvent;
 
+  /// `realtime_transport` / `realtime_url` (gateway Phoenix). Selalu terisi:
+  /// field yang hilang atau tidak dikenal menjadi `mqtt` / string kosong.
+  final String realtimeTransport;
+  final String realtimeUrl;
+
   AppConfig({
     required this.baseUrl,
     required this.brokerLbUrl,
@@ -32,6 +42,8 @@ class AppConfig {
     required this.syncOnConnect,
     required this.enableSync,
     required this.enableSyncEvent,
+    this.realtimeTransport = 'mqtt',
+    this.realtimeUrl = '',
   });
 
   factory AppConfig.fromJson(Json json) {
@@ -56,6 +68,10 @@ class AppConfig {
           .map((t) => t ?? false),
       enableSyncEvent: optionFromJson(json['enable_sync_event'] as bool?) //
           .map((t) => t ?? true),
+      realtimeTransport: parseRealtimeTransport(json['realtime_transport']),
+      realtimeUrl: json['realtime_url'] is String
+          ? (json['realtime_url'] as String).trim()
+          : '',
     );
   }
 
@@ -75,6 +91,8 @@ class AppConfig {
       extras.match(() {}, (it) => s.configExtras = it);
       enableSync.match(() {}, (v) => s.isSyncEnabled = v);
       enableSyncEvent.match(() {}, (v) => s.isSyncEventEnabled = v);
+      s.realtimeTransport = realtimeTransport;
+      s.realtimeUrl = realtimeUrl;
 
       return Tuple2(null, s);
     });

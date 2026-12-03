@@ -28,6 +28,29 @@ mixin QRealtimeService {
   late final Stream<QMqttMessage> _mqttUpdates =
       mqttUpdates().map((s) => s.transform(mqttExpandTransformer)).run(mqtt);
 
+  /// Event dari gateway Phoenix, sudah berbentuk [QMqttMessage] bertopic gaya
+  /// MQTT. Tidak pernah emit selama mode `mqtt` (default).
+  @protected
+  final StreamController<QMqttMessage> phoenixUpdates$ =
+      StreamController<QMqttMessage>.broadcast(sync: true);
+
+  /// `true` selama klien Phoenix berjalan; mengaktifkan dedupe lintas sumber
+  /// pada mode `both`. Selalu `false` pada mode `mqtt`.
+  @protected
+  bool Function() isPhoenixActive = () => false;
+
+  /// `true` bila socket Phoenix tersambung dan `user:me` sudah di-join.
+  @protected
+  bool Function() isPhoenixConnected = () => false;
+
+  /// Gabungan jalur MQTT dan Phoenix untuk semua stream event realtime.
+  /// Pada mode `mqtt` hanya meneruskan event MQTT apa adanya.
+  late final Stream<QMqttMessage> _realtimeUpdates = mergeRealtimeUpdates(
+    _mqttUpdates,
+    phoenixUpdates$.stream,
+    dedupeActive: () => isPhoenixActive(),
+  );
+
   // mqtt_client snapshots callbacks at connect. Initialize only the bridge,
   // leaving application message/receipt/typing streams lazy.
   @protected
@@ -71,6 +94,7 @@ mixin QRealtimeService {
 
   Duration _interval() {
     if (storage.token == null) return storage.syncInterval;
+    if (isPhoenixConnected()) return storage.syncIntervalWhenConnected;
     return mqtt.connectionStatus?.state == MqttConnectionState.connected
         ? storage.syncIntervalWhenConnected
         : storage.syncInterval;
@@ -175,7 +199,7 @@ mixin QRealtimeService {
     return StreamGroup.mergeBroadcast([
       messageReceivedSubs$.stream.where(_isNotSentHere),
       _synchronize().where(_isNotSentHere),
-      _mqttUpdates.transform(mqttMessageReceivedTransformer),
+      _realtimeUpdates.transform(mqttMessageReceivedTransformer),
     ])
         .where((m) => seen.add(m.id))
         .tap((it) =>
@@ -210,7 +234,7 @@ mixin QRealtimeService {
     return StreamGroup.mergeBroadcast([
       _synchronizeEvent().transform(syncMessageReadTransformerImpl),
       syncEventSubs$.stream.transform(syncMessageReadTransformerImpl),
-      _mqttUpdates.transform(mqttMessageReadTransformerImpl),
+      _realtimeUpdates.transform(mqttMessageReadTransformerImpl),
     ]).transform(_applyReceipts());
   }
 
@@ -218,7 +242,7 @@ mixin QRealtimeService {
     return StreamGroup.mergeBroadcast([
       _synchronizeEvent().transform(syncMessageDeliveredTransformerImpl),
       syncEventSubs$.stream.transform(syncMessageDeliveredTransformerImpl),
-      _mqttUpdates.transform(mqttMessageDeliveredTransformerImpl),
+      _realtimeUpdates.transform(mqttMessageDeliveredTransformerImpl),
     ]).transform(_applyReceipts());
   }
 
@@ -247,7 +271,7 @@ mixin QRealtimeService {
     return StreamGroup.mergeBroadcast([
       _synchronizeEvent().transform(syncMessageDeletedTransformerImpl),
       syncEventSubs$.stream.transform(syncMessageDeletedTransformerImpl),
-      _mqttUpdates.transform(mqttMessageDeletedTransformerImpl)
+      _realtimeUpdates.transform(mqttMessageDeletedTransformerImpl)
     ])
         .map((state) => state.run(storage.messages))
         .tap((it) => storage.messages = it.second.toSet())
@@ -256,7 +280,7 @@ mixin QRealtimeService {
   }
 
   Stream<QMessage> getMessageUpdatedStream() {
-    return _mqttUpdates
+    return _realtimeUpdates
         .transform(mqttMessageUpdatedTransformerImpl)
         .map((state) => state.run(storage.messages))
         .tap((it) => storage.messages = it.second.toSet())
@@ -264,20 +288,98 @@ mixin QRealtimeService {
   }
 
   Stream<QUserTyping> getUserTypingStream() {
-    return _mqttUpdates.transform(mqttUserTypingTransformerImpl);
+    return _realtimeUpdates.transform(mqttUserTypingTransformerImpl);
   }
 
   Stream<QUserPresence> getUserPresenceStream() {
-    return _mqttUpdates.transform(mqttUserPresenceTransformerImpl);
+    return _realtimeUpdates.transform(mqttUserPresenceTransformerImpl);
   }
 
   Stream<int> getRoomClearedStream() {
     return StreamGroup.mergeBroadcast([
       _synchronizeEvent().transform(syncRoomClearedTransformerImpl),
       syncEventSubs$.stream.transform(syncRoomClearedTransformerImpl),
-      _mqttUpdates.transform(mqttRoomClearedTransformerImpl),
+      _realtimeUpdates.transform(mqttRoomClearedTransformerImpl),
     ]);
   }
+}
+
+/// Gabungkan event MQTT dan Phoenix menjadi satu stream broadcast.
+///
+/// Pada mode `both` event yang sama datang dari dua jalur. Pesan baru sudah
+/// dibuang oleh `_SeenMessageIds` (per id), tetapi update/notifikasi/receipt/
+/// typing tidak punya id. Event dengan topic+payload sama yang datang dari
+/// sumber BERBEDA dalam [window] dianggap salinan dan dibuang; pengulangan dari
+/// sumber yang sama (mis. typing `1` dua kali) tetap diteruskan.
+///
+/// Dedupe hanya berjalan bila [dedupeActive] `true`, jadi pada mode `mqtt`
+/// stream ini murni meneruskan event MQTT.
+Stream<QMqttMessage> mergeRealtimeUpdates(
+  Stream<QMqttMessage> mqtt,
+  Stream<QMqttMessage> phoenix, {
+  required bool Function() dedupeActive,
+  Duration window = const Duration(seconds: 3),
+  DateTime Function() now = DateTime.now,
+}) {
+  final recent = <String, _Recent>{};
+  StreamSubscription<QMqttMessage>? mqttSub;
+  StreamSubscription<QMqttMessage>? phoenixSub;
+  late StreamController<QMqttMessage> controller;
+
+  // Topic sisi user (`<token>/c`, `/update`, `/n`) berbeda antar sumber;
+  // samakan. Topic room identik di kedua sumber.
+  String? keyOf(QMqttMessage m) {
+    final parts = m.topic.split('/');
+    if (parts.first == 'r') return '${m.topic}|${m.payload}';
+    if (parts.length == 2 && const {'c', 'update', 'n'}.contains(parts[1])) {
+      return '${parts[1]}|${m.payload}';
+    }
+    return null;
+  }
+
+  void emit(QMqttMessage m, int source) {
+    if (dedupeActive()) {
+      final key = keyOf(m);
+      if (key != null) {
+        final t = now();
+        final prev = recent[key];
+        if (prev != null && prev.source != source && t.difference(prev.at) < window) {
+          recent.remove(key);
+          return;
+        }
+        recent[key] = _Recent(source, t);
+        if (recent.length > 500) {
+          recent.removeWhere((_, v) => t.difference(v.at) >= window);
+        }
+      }
+    } else if (recent.isNotEmpty) {
+      recent.clear();
+    }
+    controller.add(m);
+  }
+
+  controller = StreamController<QMqttMessage>.broadcast(
+    sync: true,
+    onListen: () {
+      mqttSub = mqtt.listen((m) => emit(m, 0), onError: controller.addError);
+      phoenixSub =
+          phoenix.listen((m) => emit(m, 1), onError: controller.addError);
+    },
+    onCancel: () {
+      mqttSub?.cancel().ignore();
+      phoenixSub?.cancel().ignore();
+      mqttSub = phoenixSub = null;
+      recent.clear();
+    },
+  );
+  return controller.stream;
+}
+
+class _Recent {
+  const _Recent(this.source, this.at);
+
+  final int source;
+  final DateTime at;
 }
 
 /// Stream broadcast yang menjalankan [source] hanya selama ada listener:
