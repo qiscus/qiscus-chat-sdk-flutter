@@ -4,22 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import '../impls/mqtt-impls.dart' show QMqttMessage;
-
-/// Mode transport realtime. `mqtt` adalah default dan perilaku lama.
-enum RealtimeMode { mqtt, both, phoenix }
-
-/// Nilai selain `both`/`phoenix` (kosong, `mqtt`, atau tidak dikenal) berarti
-/// MQTT, jalur yang tidak boleh berubah perilakunya.
-RealtimeMode parseRealtimeMode(String? value) {
-  switch (value) {
-    case 'both':
-      return RealtimeMode.both;
-    case 'phoenix':
-      return RealtimeMode.phoenix;
-    default:
-      return RealtimeMode.mqtt;
-  }
-}
+export '../realtime/adapter.dart' show RealtimeMode, parseRealtimeMode;
 
 // ---------------------------------------------------------------------------
 // Transport (bisa diganti di test)

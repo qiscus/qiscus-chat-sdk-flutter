@@ -40,7 +40,6 @@ import 'impls/room/get-total-unread-count-impl.dart';
 import 'impls/room/publish-custom-event-impl.dart';
 import 'impls/room/remove-participant-impl.dart';
 import 'impls/room/update-chat-room-impl.dart';
-import 'impls/sync.dart';
 import 'impls/user/block-user-impl.dart';
 import 'impls/user/get-blocked-users-impl.dart';
 import 'impls/user/get-nonce-impl.dart';
@@ -279,6 +278,9 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
 
   late final StreamController<QMessage> _messageReceivedSubs$ =
       StreamController();
+
+  @override
+  StreamController<QMessage>? get syncMessageSubs => _messageReceivedSubs$;
 
   late final Stream<QMessage> _messageReceived$ = getMessageReceivedStream(
     markAsDelivered: markAsDelivered,
@@ -1241,51 +1243,12 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
     }).ignore();
   }
 
-  void synchronize({String? lastMessageId}) async {
-    // Tanpa argumen, pakai cursor yang sama dengan loop sync. Dulu `null`
-    // diteruskan apa adanya sehingga parameter `last_received_comment_id`
-    // hilang dari request dan cursor diabaikan.
-    var cursor = lastMessageId ??
-        (_storage.currentUser?.lastMessageId ?? _storage.lastMessageId)
-            .toString();
-    await _runSync(() async {
-      var r = await synchronizeImpl(cursor).run(_dio).runOrThrow();
-      // `setLastMessageId` hanya maju dan ikut memperbarui
-      // `currentUser.lastMessageId`, yang dibaca lebih dulu oleh loop sync.
-      // Respons kosong (0) atau id lama tidak memundurkan cursor.
-      _storage.setLastMessageId(r.first);
-      r.second.sortedByTimestamp().forEach(_messageReceivedSubs$.sink.add);
-    });
+  void synchronize({String? lastMessageId}) {
+    syncAdapter.synchronize(lastMessageId: lastMessageId).ignore();
   }
 
-  void synchronizeEvent({String? lastEventId}) async {
-    // Tanpa argumen, pakai cursor yang sama dengan loop sync event.
-    var cursor = int.tryParse(lastEventId ?? '') ??
-        (_storage.currentUser?.lastEventId ?? _storage.lastEventId);
-    await _runSync(() async {
-      var r = await synchronizeEventImpl(cursor).run(_dio).runOrThrow();
-      // Dulu hasilnya dibuang: event tidak pernah sampai ke stream SDK dan
-      // cursor tidak maju. Cursor hanya maju, sama seperti loop sync event.
-      _storage.setLastEventId(r.first);
-      r.second.forEach(syncEventSubs$.add);
-    });
-  }
-
-  /// Jalankan sync publik tanpa pernah melempar error.
-  ///
-  /// `synchronize()`/`synchronizeEvent()` bertipe `void ... async`, jadi error
-  /// yang lolos menjadi uncaught async error di zone aplikasi. `tryCatch`
-  /// (lib/src/core.dart) melempar ulang semua error selain `DioException`,
-  /// termasuk `QError` dari `sendApiRequest` - artinya setiap request yang
-  /// gagal. Semua kegagalan kini hanya dilaporkan lewat `onRealtimeError()`.
-  Future<void> _runSync(Future<void> Function() body) async {
-    try {
-      await body();
-    } catch (error, stackTrace) {
-      realtimeErrors$.add(
-        QError.from(error, stackTrace),
-      );
-    }
+  void synchronizeEvent({String? lastEventId}) {
+    syncAdapter.synchronizeEvent(lastEventId: lastEventId).ignore();
   }
 
   Future<QUser> unblockUser({required String userId}) {
