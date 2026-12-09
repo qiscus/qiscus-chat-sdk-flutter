@@ -19,6 +19,15 @@
   `onDisconnected()` and `onReconnecting()` follow the active transport
 - `setupWithCustomServer(enableRealtimeGateway: false)` keeps MQTT even when
   the server asks for Phoenix; `QiscusSDK.realtimeMode` shows the mode in use
+- fix `QError(QError(null))` when a request fails: `QError.from` now passes an
+  existing `QError` through unchanged (used by `tryCatch`, `tryCR`, realtime
+  sync and mqtt helpers), and `DioException`s are converted to a readable
+  message: server `error.detailed_messages[0]` / `error.message` (falling
+  back to HTTP status and body) when there is a response, and
+  `<type>: <message/error>` (e.g. `connection error: SocketException: Failed
+  host lookup ...`) when there is none, instead of `"null"`
+- add optional `QError.statusCode` (HTTP status, null without a response);
+  `message` and `stackTrace` are unchanged
 
 # 2.3.1
 

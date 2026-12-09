@@ -58,11 +58,10 @@ abstract class TopicBuilder {
 
 TaskEither<QError, T> tryCatch<T>(Future<T> Function() fn) {
   return TaskEither.tryCatch(fn, (e, stack) {
-    if (e is DioException) {
-      var response = e.response;
-      return QError(response.toString(), stack);
-    }
-    throw QError(e.toString(), stack);
+    if (e is DioException) return QError.from(e, stack);
+    // Rethrown (not returned) on purpose: callers rely on this. An existing
+    // QError is passed through unchanged instead of being wrapped again.
+    throw QError.from(e, stack);
   });
 }
 

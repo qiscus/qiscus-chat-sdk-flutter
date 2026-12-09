@@ -1283,7 +1283,7 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
       await body();
     } catch (error, stackTrace) {
       realtimeErrors$.add(
-        error is QError ? error : QError(error.toString(), stackTrace),
+        QError.from(error, stackTrace),
       );
     }
   }
