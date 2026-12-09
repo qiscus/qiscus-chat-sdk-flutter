@@ -18,12 +18,14 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
     required this.storage,
     required this.dio,
     required this.logger,
+    required this.errors,
     PhoenixTransport transport = const WebSocketPhoenixTransport(),
     Random? random,
     Duration heartbeat = const Duration(seconds: 30),
   }) {
     client = PhoenixRealtimeClient(
-      url: () => storage.realtimeUrl,
+      url: () => _socketUrl ?? storage.realtimeUrl,
+      ownUser: () => storage.userId,
       fetchSocketToken: () => _fetchToken('realtime_token'),
       fetchRoomToken: (roomId) =>
           _fetchToken('realtime_room_token', roomId: roomId),
@@ -37,11 +39,18 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
     client.onTransportChanged.listen((_) => _configReload.add(null));
     client.onTokenNotFound.listen((_) => _configReload.add(null));
     client.onRoomLeft.listen(_roomLeft.add);
+    client.onAuthFailed.listen((_) {
+      logger.log('QRealtime(phoenix) -> realtime_token rejected (403); '
+          'reconnect stopped until token change, open() or login');
+      errors.add(QError('Realtime token rejected (403)', null, 403));
+    });
   }
 
   final Storage storage;
   final Dio dio;
   final Logger logger;
+  final StreamController<QError> errors;
+  String? _socketUrl;
   late final PhoenixRealtimeClient client;
 
   final _resync = StreamController<Duration>.broadcast(sync: true);
@@ -133,19 +142,37 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
     _emitState();
   }
 
+  /// `results.url` hanya dipakai bila wss tanpa userinfo, query, fragment
+  /// (SPEC §2.1); selain itu jatuh ke `realtime_url`.
+  static String? _validGatewayUrl(Object? value) {
+    if (value is! String) return null;
+    final uri = Uri.tryParse(value);
+    if (uri == null || uri.scheme != 'wss' || uri.host.isEmpty) return null;
+    if (uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment) return null;
+    return value;
+  }
+
   /// Token socket/room dari sdk-api. Gagal (mis. 403 setelah token user
   /// direset) dilempar sebagai [PhoenixTokenException]; klien Phoenix lalu
   /// mundur dengan backoff, tidak pernah crash.
   Future<String?> _fetchToken(String path, {int? roomId}) async {
     try {
-      final response = await dio.get<Object?>(
-        path,
-        queryParameters: roomId == null ? null : {'room_id': roomId},
-      );
+      final response = await dio
+          .get<Object?>(
+            path,
+            queryParameters: roomId == null ? null : {'room_id': roomId},
+          )
+          .timeout(const Duration(seconds: 10)); // SPEC L3
       final data = response.data;
       final results = data is Map ? data['results'] : null;
       final token = results is Map ? results['token'] : null;
+      if (path == 'realtime_token' && results is Map) {
+        _socketUrl = _validGatewayUrl(results['url']);
+      }
       return token is String ? token : null;
+    } on TimeoutException {
+      logger.log('QRealtime(phoenix) -> $path timed out');
+      throw PhoenixTokenException('request timed out');
     } on DioException catch (error) {
       logger.log('QRealtime(phoenix) -> $path failed '
           '(status ${error.response?.statusCode})');

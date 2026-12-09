@@ -57,6 +57,7 @@ Reader<Tuple2<Storage, Logger>, Dio> getDio =
       requestBody: true,
       requestHeader: true,
       responseBody: true,
+      logPrint: (o) => logger.log(o.toString()),
     ));
   }
   return dio;

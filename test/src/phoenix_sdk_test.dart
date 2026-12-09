@@ -293,19 +293,55 @@ void main() {
       expect(f.gateway.last.pushed('phx_leave', topic: 'room:1'), hasLength(1));
     });
 
-    test('presence and custom events are no-ops that do not wait or error',
-        () async {
+    test('presence and custom events are no-ops, one QError per feature '
+        'per login session', () async {
       final f = await fixture(transport: 'phoenix');
       await f.login();
       await waitFor(() => f.phoenixConnected);
       final clock = Stopwatch()..start();
-      await f.sdk.publishOnlinePresence(isOnline: true);
-      await f.sdk.publishCustomEvent(roomId: 1, payload: {'a': 1});
-      f.sdk.subscribeUserOnlinePresence('x');
-      expect(await f.sdk.subscribeCustomEvent(roomId: 1).toList(), isEmpty);
+      for (var i = 0; i < 3; i++) {
+        await f.sdk.publishOnlinePresence(isOnline: true);
+        await f.sdk.publishCustomEvent(roomId: 1, payload: {'a': 1});
+        f.sdk.subscribeUserOnlinePresence('x');
+        expect(await f.sdk.subscribeCustomEvent(roomId: 1).toList(), isEmpty);
+      }
       expect(clock.elapsed, lessThan(const Duration(seconds: 1)));
-      expect(f.realtimeErrors, isEmpty);
       expect(f.broker.connections, 0);
+      await Future<void>.delayed(Duration.zero);
+      List<QError> only(String w) =>
+          f.realtimeErrors.where((e) => e.message.contains(w)).toList();
+      expect(only('presence'), hasLength(1));
+      expect(only('custom events'), hasLength(1));
+
+      // Logout mereset: sesi baru boleh memperingatkan lagi.
+      await f.sdk.clearUser();
+      await f.login();
+      await waitFor(() => f.phoenixConnected);
+      await f.sdk.publishOnlinePresence(isOnline: true);
+      await f.sdk.publishOnlinePresence(isOnline: true);
+      await Future<void>.delayed(Duration.zero);
+      expect(only('presence'), hasLength(2));
+      expect(only('custom events'), hasLength(1));
+    });
+
+    test('phoenix without url and enable_realtime=false: sync only (weapr)',
+        () async {
+      final f = await fixture(transport: 'phoenix', url: '');
+      final cfg = configJson(transport: 'phoenix', url: '');
+      (cfg['results']! as Map)
+        ..['enable_realtime'] = false
+        ..['broker_url'] = 'realtime-disabled.invalid';
+      f.nextConfig = cfg;
+      f.sdk.storage
+        ..isRealtimeEnabled = false
+        ..brokerUrl = 'realtime-disabled.invalid';
+      await f.login();
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(f.sdk.activeRealtimeAdapters, ['sync']);
+      expect(f.count('mqtt_config'), 0);
+      expect(f.count('realtime_token'), 0);
+      expect(f.broker.connections, 0);
+      expect(f.gateway.connects, isEmpty);
     });
 
     test('gateway resync triggers a REST sync after the jitter', () async {
@@ -319,17 +355,22 @@ void main() {
       await waitFor(() => f.count('sync') > before);
     });
 
-    test('token 403 keeps backing off, nothing escapes', () async {
+    test('token 403 stops the loop, reports QError(403); open() restarts',
+        () async {
       final f = await fixture(transport: 'phoenix');
       f.socketTokenStatus = 403;
       final escaped = <Object>[];
       await runZonedGuarded(() async {
         await f.login();
-        await waitFor(() => f.count('realtime_token') >= 2);
+        await waitFor(() => f.realtimeErrors.any((e) => e.statusCode == 403));
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
       }, (e, _) => escaped.add(e));
       expect(escaped, isEmpty);
+      expect(f.count('realtime_token'), 1, reason: 'no retry after 403');
+      expect(f.realtimeErrors.where((e) => e.statusCode == 403), hasLength(1));
       expect(f.gateway.connects, isEmpty);
       f.socketTokenStatus = null;
+      await f.sdk.openRealtimeConnection();
       await waitFor(() => f.phoenixConnected);
     });
 

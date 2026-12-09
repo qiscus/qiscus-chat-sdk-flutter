@@ -28,6 +28,7 @@ class Harness {
     client.onTransportChanged.listen(transportChanges.add);
     client.onTokenNotFound.listen((_) => notFound++);
     client.onRoomLeft.listen(roomLeft.add);
+    client.onAuthFailed.listen((_) => authFailed++);
   }
 
   final transport = FakePhoenixTransport();
@@ -39,6 +40,7 @@ class Harness {
   int socketTokenFetches = 0;
   int resyncs = 0;
   int notFound = 0;
+  int authFailed = 0;
   Object? socketTokenError;
 
   List<String> get topics => updates.map((u) => u.topic).toList();
@@ -138,20 +140,22 @@ void main() {
         expect(h.client.connected, isFalse);
         expect(h.transport.connects, hasLength(1));
 
-        async.elapse(const Duration(milliseconds: 999));
+        // Socket LIVE baru tutup: 200..5000 ms (random 0.5 -> 2600 ms), lalu
+        // langkah 2 s (1500 ms) dan 5 s (3750 ms) dengan faktor 0.75.
+        async.elapse(const Duration(milliseconds: 2599));
         expect(h.transport.connects, hasLength(1));
         async.elapse(const Duration(milliseconds: 2));
-        expect(h.transport.connects, hasLength(2), reason: 'after 1s');
+        expect(h.transport.connects, hasLength(2), reason: 'after 2.6s');
 
-        async.elapse(const Duration(milliseconds: 1900));
+        async.elapse(const Duration(milliseconds: 1498));
         expect(h.transport.connects, hasLength(2));
-        async.elapse(const Duration(milliseconds: 200));
-        expect(h.transport.connects, hasLength(3), reason: 'after 2s more');
+        async.elapse(const Duration(milliseconds: 2));
+        expect(h.transport.connects, hasLength(3), reason: 'after 1.5s more');
 
-        async.elapse(const Duration(milliseconds: 3800));
+        async.elapse(const Duration(milliseconds: 3748));
         expect(h.transport.connects, hasLength(3));
-        async.elapse(const Duration(milliseconds: 200));
-        expect(h.transport.connects, hasLength(4), reason: 'after 4s more');
+        async.elapse(const Duration(milliseconds: 2));
+        expect(h.transport.connects, hasLength(4), reason: 'after 3.75s more');
 
         h.transport.failConnect = false;
         async.elapse(const Duration(seconds: 9));
@@ -165,16 +169,22 @@ void main() {
       });
     });
 
-    test('backoff is capped at 30s', () {
-      expect(phoenixBackoffDelay(0, () => 0.5), const Duration(seconds: 1));
-      expect(phoenixBackoffDelay(2, () => 0.5), const Duration(seconds: 4));
-      expect(phoenixBackoffDelay(5, () => 0.5), const Duration(seconds: 30));
-      expect(phoenixBackoffDelay(50, () => 0.5), const Duration(seconds: 30));
-      expect(phoenixBackoffDelay(0, () => 0).inMilliseconds, 800);
-      expect(phoenixBackoffDelay(0, () => 1).inMilliseconds, 1200);
+    test('backoff follows 1,2,5,10,30 s x 0.5..1.0 (L10)', () {
+      Duration d(int n, double r, {bool live = false}) =>
+          phoenixBackoffDelay(n, () => r, afterLive: live);
+      expect(d(0, 0.5).inMilliseconds, 750);
+      expect(d(2, 0.5).inMilliseconds, 3750);
+      expect(d(4, 0.5).inMilliseconds, 22500);
+      expect(d(50, 0.5).inMilliseconds, 22500);
+      expect(d(0, 0).inMilliseconds, 500);
+      expect(d(4, 1).inMilliseconds, 30000);
+      expect(d(0, 0, live: true).inMilliseconds, 200);
+      expect(d(0, 1, live: true).inMilliseconds, 5000);
+      expect(d(1, 0, live: true).inMilliseconds, 1000,
+          reason: 'afterLive only affects attempt 0');
     });
 
-    test('token fetch 403 keeps backing off and never throws', () {
+    test('token fetch 403 stops the loop until start/reopen (D3)', () {
       fakeAsync((async) {
         final h = Harness();
         h.socketTokenError =
@@ -182,20 +192,17 @@ void main() {
         h.client.start();
         async.flushMicrotasks();
         expect(h.socketTokenFetches, 1);
+        expect(h.authFailed, 1);
 
-        async.elapse(const Duration(milliseconds: 1002));
-        expect(h.socketTokenFetches, 2);
-        async.elapse(const Duration(milliseconds: 2002));
-        expect(h.socketTokenFetches, 3);
-        async.elapse(const Duration(milliseconds: 4002));
-        expect(h.socketTokenFetches, 4);
+        async.elapse(const Duration(minutes: 5));
+        expect(h.socketTokenFetches, 1, reason: 'no retry after 403');
         expect(h.transport.connects, isEmpty);
-        expect(h.client.connected, isFalse);
         expect(h.notFound, 0);
 
-        // Token berhasil lagi: tersambung.
+        // Token user baru / open(): mulai lagi.
         h.socketTokenError = null;
-        async.elapse(const Duration(seconds: 8, milliseconds: 5));
+        h.client.start();
+        async.flushMicrotasks();
         expect(h.client.connected, isTrue);
         h.client.dispose();
       });
@@ -405,7 +412,7 @@ void main() {
           h.client.start();
           async.flushMicrotasks();
           h.transport.last.serverClose();
-          async.elapse(const Duration(milliseconds: 1002));
+          async.elapse(const Duration(milliseconds: 2700));
 
           expect(h.transport.connects, hasLength(2));
           expect(h.roomTokenFetches, [7, 7]);

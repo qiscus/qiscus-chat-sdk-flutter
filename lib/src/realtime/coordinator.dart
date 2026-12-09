@@ -133,6 +133,7 @@ class RealtimeCoordinator {
       storage: storage,
       dio: dio,
       logger: logger,
+      errors: errors,
       transport: _transport,
       random: _random,
       heartbeat: _heartbeat,
@@ -258,6 +259,7 @@ class RealtimeCoordinator {
     _configReloadTimer?.cancel();
     _configReloadTimer = null;
     _openRooms.clear();
+    _unsupportedWarned.clear(); // satu QError per fitur per sesi login
     for (final name in _active.toList()) {
       _leave(name);
     }
@@ -313,12 +315,30 @@ class RealtimeCoordinator {
     if (_apply()) sync.syncNow().ignore();
   }
 
-  /// Setelah `transport_changed` (atau 404 pada token) tunggu 0..5 dtk supaya
-  /// semua klien tidak menembak API bersamaan, lalu baca ulang config.
+  /// Jeda retry config (SPEC L2), detik; dikali acak 0,5..1,0.
+  static const _configRetrySteps = [2, 5, 10, 30, 60];
+
+  Duration _configDelay(int attempt) {
+    // Pemicu awal (`transport_changed`): tunggu 0..5 dtk.
+    if (attempt == 0) return _configReloadDelay();
+    final step = _configRetrySteps[
+        min(attempt - 1, _configRetrySteps.length - 1)];
+    final factor = 0.5 + (_random ?? _defaultRandom).nextDouble() * 0.5;
+    return Duration(milliseconds: (step * 1000 * factor).round());
+  }
+
+  final _defaultRandom = Random();
+
+  /// Setelah `transport_changed` (atau 404 pada token) baca ulang config;
+  /// bila gagal, coba lagi 2, 5, 10, 30, 60 dtk lalu berhenti sampai pemicu
+  /// berikutnya.
   void scheduleConfigReload([int attempt = 0]) {
     if (!storage.isLogin || _configReloadTimer != null) return;
-    final delay =
-        attempt == 0 ? _configReloadDelay() : Duration(seconds: 5 * attempt);
+    if (attempt > _configRetrySteps.length) {
+      _log('config reload gave up; waiting for the next trigger');
+      return;
+    }
+    final delay = _configDelay(attempt);
     _log('reload config in ${delay.inMilliseconds} ms (attempt $attempt)');
     _configReloadTimer = Timer(delay, () {
       _configReloadTimer = null;
@@ -333,7 +353,7 @@ class RealtimeCoordinator {
     } catch (error, stackTrace) {
       _log('cannot reload app config: $error');
       errors.add(QError('Cannot reload app config: $error', stackTrace));
-      if (attempt < 3) scheduleConfigReload(attempt + 1);
+      scheduleConfigReload(attempt + 1);
       return;
     }
     applyConfigChange();
@@ -384,7 +404,7 @@ class RealtimeCoordinator {
     if (_unsupportedWarned.add(feature)) {
       logger.log('QRealtime(phoenix) -> $feature is not supported by the '
           'realtime gateway; ignored');
-      // TODO(commit 3): satu QError ke realtimeErrors$ per fitur (SPEC D10).
+      errors.add(QError('$feature is not supported in phoenix realtime mode'));
     }
     return true;
   }

@@ -31,7 +31,7 @@ class WebSocketPhoenixTransport implements PhoenixTransport {
   @override
   Future<PhoenixConnection> connect(Uri uri) async {
     final socket = await WebSocket.connect(uri.toString())
-        .timeout(const Duration(seconds: 15));
+        .timeout(const Duration(seconds: 10)); // SPEC L4
     return _IoPhoenixConnection(socket);
   }
 }
@@ -68,13 +68,23 @@ class PhoenixTokenException implements Exception {
   String toString() => 'PhoenixTokenException($statusCode): $message';
 }
 
-/// Backoff exponential (1 dtk, x2, batas 30 dtk) dengan jitter +-20%.
-Duration phoenixBackoffDelay(int attempt, double Function() random) {
-  const base = 1000;
-  const cap = 30000;
-  final ms = min(cap, base * pow(2, min(attempt, 20)).toInt());
-  final factor = 1 + (random() * 2 - 1) * 0.2;
-  return Duration(milliseconds: (ms * factor).round());
+/// Langkah backoff (detik), SPEC L10.
+const phoenixBackoffSteps = [1, 2, 5, 10, 30];
+
+/// Jeda sebelum percobaan ke-[attempt] (mulai 0): langkah
+/// [phoenixBackoffSteps] x acak 0,5..1,0. Bila socket yang sudah LIVE baru
+/// saja tertutup dan [attempt] masih 0 ([afterLive]): acak 200..5000 ms.
+Duration phoenixBackoffDelay(
+  int attempt,
+  double Function() random, {
+  bool afterLive = false,
+}) {
+  if (afterLive && attempt == 0) {
+    return Duration(milliseconds: 200 + (random() * 4800).round());
+  }
+  final step = phoenixBackoffSteps[min(attempt, phoenixBackoffSteps.length - 1)];
+  final factor = 0.5 + random() * 0.5;
+  return Duration(milliseconds: (step * 1000 * factor).round());
 }
 
 enum _RoomState { idle, joining, joined }
@@ -86,6 +96,7 @@ class _Room {
   _RoomState state = _RoomState.idle;
   int attempt = 0;
   Timer? timer;
+  Timer? stable;
   _Channel? channel;
 }
 
@@ -119,6 +130,8 @@ class PhoenixRealtimeClient {
     Random? random,
     this.heartbeatInterval = const Duration(seconds: 30),
     this.joinTimeout = const Duration(seconds: 10),
+    this.openTimeout = const Duration(seconds: 10),
+    this.ownUser,
     this.log,
   })  : _transport = transport,
         _random = random ?? Random();
@@ -129,6 +142,12 @@ class PhoenixRealtimeClient {
   final Future<String?> Function(int roomId) fetchRoomToken;
   final Duration heartbeatInterval;
   final Duration joinTimeout;
+
+  /// Batas membuka socket (SPEC L4).
+  final Duration openTimeout;
+
+  /// Email user yang login; typing miliknya sendiri (echo gateway) dibuang.
+  final String? Function()? ownUser;
   final void Function(String message)? log;
 
   final PhoenixTransport _transport;
@@ -142,6 +161,7 @@ class PhoenixRealtimeClient {
   final _tokenNotFound = StreamController<void>.broadcast(sync: true);
   final _roomLeft = StreamController<int>.broadcast(sync: true);
   final _connection = StreamController<bool>.broadcast(sync: true);
+  final _authFailed = StreamController<void>.broadcast(sync: true);
 
   /// Event gateway dalam bentuk topic gaya MQTT.
   Stream<QMqttMessage> get updates => _updates.stream;
@@ -159,6 +179,10 @@ class PhoenixRealtimeClient {
   /// Server mengeluarkan user dari room (`room_left`); tidak di-rejoin.
   Stream<int> get onRoomLeft => _roomLeft.stream;
 
+  /// Token user ditolak (403 dari endpoint token): loop reconnect dihentikan
+  /// sampai [start]/[reopen] dipanggil lagi (SPEC D3/S7).
+  Stream<void> get onAuthFailed => _authFailed.stream;
+
   /// `true` saat socket terbuka dan `user:me` berhasil di-join.
   Stream<bool> get onConnectionChanged => _connection.stream;
 
@@ -173,6 +197,9 @@ class PhoenixRealtimeClient {
   StreamSubscription<String>? _sub;
   Timer? _retryTimer;
   Timer? _heartbeatTimer;
+  Timer? _stableTimer;
+  bool _afterLive = false;
+  bool _authBlocked = false;
   String? _pendingHeartbeat;
   _Channel? _userChannel;
   final _timers = <Timer>{};
@@ -195,7 +222,16 @@ class PhoenixRealtimeClient {
 
   /// Buka socket dan join `user:me`. Idempotent, tidak pernah melempar.
   void start() {
-    if (_running) return;
+    if (_running) {
+      if (!_authBlocked) return;
+      // Berhenti karena 403: user token mungkin sudah berganti.
+      _authBlocked = false;
+      _generation++;
+      _attempt = 0;
+      _connect(_generation);
+      return;
+    }
+    _authBlocked = false;
     _running = true;
     _generation++;
     _attempt = 0;
@@ -213,6 +249,7 @@ class PhoenixRealtimeClient {
     _retryTimer = null;
     _teardown();
     _attempt = 0;
+    _afterLive = false;
     _everConnected = false;
   }
 
@@ -230,7 +267,7 @@ class PhoenixRealtimeClient {
       start();
       return;
     }
-    if (connected || _conn != null) return;
+    if (_authBlocked || connected || _conn != null) return;
     final timer = _retryTimer;
     if (timer == null) return;
     timer.cancel();
@@ -268,9 +305,13 @@ class PhoenixRealtimeClient {
     _userChannel = null;
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
+    _cancel(_stableTimer);
+    _stableTimer = null;
     _pendingHeartbeat = null;
     _replies.clear();
+    if (wasConnected) _afterLive = true;
     for (final room in _rooms.values) {
+      _cancel(room.stable);
       _cancel(room.timer);
       room.timer = null;
       room.state = _RoomState.idle;
@@ -294,10 +335,10 @@ class PhoenixRealtimeClient {
       token = await fetchSocketToken();
     } catch (error) {
       if (gen != _generation) return;
-      _log('socket token failed: $error');
-      if (error is PhoenixTokenException && error.statusCode == 404) {
-        _tokenNotFound.add(null);
-      }
+      final status = error is PhoenixTokenException ? error.statusCode : null;
+      _log('socket token failed (status $status): $error');
+      if (status == 403) return _authFail(gen);
+      if (status == 404) _tokenNotFound.add(null);
       _scheduleRetry(gen);
       return;
     }
@@ -309,7 +350,7 @@ class PhoenixRealtimeClient {
 
     PhoenixConnection conn;
     try {
-      conn = await _transport.connect(_socketUri(token));
+      conn = await _transport.connect(_socketUri(token)).timeout(openTimeout);
     } catch (error) {
       if (gen != _generation) return;
       _log('socket connect failed: $error');
@@ -344,7 +385,16 @@ class PhoenixRealtimeClient {
     } else if (base.startsWith('http://')) {
       base = 'ws://${base.substring(7)}';
     }
-    return Uri.parse('$base/socket/websocket'
+    // SPEC §3: `/socket/websocket` dipertahankan, `/socket` ditambah
+    // `/websocket`, selain itu ditambah `/socket/websocket`.
+    if (base.endsWith('/socket/websocket')) {
+      // sudah lengkap
+    } else if (base.endsWith('/socket')) {
+      base = '$base/websocket';
+    } else {
+      base = '$base/socket/websocket';
+    }
+    return Uri.parse('$base'
         '?token=${Uri.encodeQueryComponent(token)}&vsn=2.0.0');
   }
 
@@ -358,12 +408,27 @@ class PhoenixRealtimeClient {
   void _scheduleRetry(int gen) {
     if (gen != _generation || !_running) return;
     if (_retryTimer != null) return;
-    final delay = phoenixBackoffDelay(_attempt, _random.nextDouble);
+    final delay = phoenixBackoffDelay(_attempt, _random.nextDouble,
+        afterLive: _afterLive);
+    _afterLive = false;
     _attempt++;
+    _log('reconnect in ${delay.inMilliseconds} ms (attempt $_attempt)');
     _retryTimer = _later(delay, () {
       _retryTimer = null;
       _connect(gen);
     });
+  }
+
+  /// 403 dari endpoint token: berhenti, tidak mencoba lagi dengan token user
+  /// yang sudah mati (SPEC D3 / S7).
+  void _authFail(int gen) {
+    if (gen != _generation || !_running) return;
+    _log('user token rejected (403): reconnect loop stopped');
+    _authBlocked = true;
+    _cancel(_retryTimer);
+    _retryTimer = null;
+    _teardown();
+    _authFailed.add(null);
   }
 
   // ---- protocol -----------------------------------------------------------
@@ -466,21 +531,21 @@ class PhoenixRealtimeClient {
     PhoenixConnection conn,
     String topic,
     Map<String, Object?> params,
-    void Function(String status) done,
+    void Function(String status, Object? response) done,
   ) {
     final ref = _nextRef();
     final channel = _Channel(topic, ref);
     var finished = false;
-    void finish(String status) {
+    void finish(String status, [Object? response]) {
       if (finished) return;
       finished = true;
       _replies.remove(ref);
-      done(status);
+      done(status, response);
     }
 
     _replies[ref] = (status, response) {
       if (status != 'ok') _log('join $topic failed: ${jsonEncode(response)}');
-      finish(status == 'ok' ? 'ok' : 'error');
+      finish(status == 'ok' ? 'ok' : 'error', response);
     };
     _later(joinTimeout, () => finish('timeout'));
     _send(conn, ref, ref, topic, 'phx_join', params);
@@ -496,16 +561,20 @@ class PhoenixRealtimeClient {
       _socketDown(conn, gen, why);
     }
 
-    channel = _join(conn, 'user:me', const {}, (status) {
+    channel = _join(conn, 'user:me', const {}, (status, _) {
       if (!identical(_userChannel, channel) || gen != _generation) return;
       if (status != 'ok') return failed('join-$status');
       channel.joined = true;
+      final first = !_everConnected;
       _userJoined = true;
-      _attempt = 0;
       _everConnected = true;
       _connection.add(true);
-      // Gateway tidak pernah memutar ulang event: wajib sync setelah join.
-      _scheduleResync(0);
+      // `_attempt` baru di-reset setelah socket LIVE 30 dtk (SPEC L7).
+      _cancel(_stableTimer);
+      _stableTimer = _later(const Duration(seconds: 30), () => _attempt = 0);
+      // Gateway tidak pernah memutar ulang event: wajib sync setelah join;
+      // segera pada connect pertama, acak 0..3 dtk pada reconnect (L6).
+      _scheduleResync(first ? 0 : 3000);
     });
     _userChannel = channel;
     channel.onClosed = () {
@@ -532,7 +601,13 @@ class PhoenixRealtimeClient {
     };
     channel.handlers['resync'] = (msg) {
       final jitter = _decodeObject(msg['payload'])?['jitter_ms'];
-      _scheduleResync(jitter is num ? jitter.toInt() : 0);
+      // 0..max(1000, jitter_ms) (SPEC D11).
+      _scheduleResync(max(1000, jitter is num ? jitter.toInt() : 0));
+    };
+    channel.handlers['bye'] = (msg) {
+      // Server segera menutup socket; reconnect hanya setelah close datang.
+      _log('bye (reason: ${msg['reason']}, retry: ${msg['retry']}); '
+          'waiting for the server close');
     };
   }
 
@@ -566,6 +641,7 @@ class PhoenixRealtimeClient {
     final room = _rooms.remove(roomId);
     if (room == null) return;
     _cancel(room.timer);
+    _cancel(room.stable);
     final channel = room.channel;
     room.state = _RoomState.idle;
     room.channel = null;
@@ -598,29 +674,58 @@ class PhoenixRealtimeClient {
         identical(_rooms[room.id], room) &&
         room.state == _RoomState.joining;
 
+    // Final: room dilupakan sampai aplikasi membukanya lagi.
+    void forget(String why) {
+      _log('room ${room.id} forgotten ($why)');
+      _desiredRooms.remove(room.id);
+      _dropRoom(room.id);
+      _roomLeft.add(room.id);
+    }
+
     String? token;
     try {
       token = await fetchRoomToken(room.id);
     } catch (error) {
-      _log('room token failed (${room.id}): $error');
+      final status = error is PhoenixTokenException ? error.statusCode : null;
+      _log('room token failed (${room.id}, status $status)');
+      if (!alive()) return;
+      if (status == 400) return forget('realtime_room_token 400');
+      if (status == 403) return _authFail(gen);
+      if (status == 404) _tokenNotFound.add(null);
+      if (status == 429) {
+        return _roomRetry(room, gen,
+            exactly: Duration(milliseconds: 1000 + _random.nextInt(1001)));
+      }
+      return _roomRetry(room, gen);
     }
     if (!alive()) return;
     if (token == null || token.isEmpty) return _roomRetry(room, gen);
 
     late _Channel channel;
-    void failed() {
+    void failed([Object? response]) {
       if (!identical(room.channel, channel)) return;
+      final reason = response is Map ? response['reason'] : null;
+      if (reason == 'room_left' || reason == 'room_cap') {
+        return forget('join refused: $reason');
+      }
+      Duration? atLeast;
+      if (reason == 'retry') {
+        final ms = response is Map ? response['retry_after_ms'] : null;
+        if (ms is num) atLeast = Duration(milliseconds: ms.toInt());
+      }
       channel.closed = true;
       room.channel = null;
-      _roomRetry(room, gen);
+      _roomRetry(room, gen, atLeast: atLeast);
     }
 
-    channel = _join(conn, 'room:${room.id}', {'token': token}, (status) {
+    channel = _join(conn, 'room:${room.id}', {'token': token}, (status, response) {
       if (!identical(room.channel, channel) || gen != _generation) return;
-      if (status != 'ok') return failed();
+      if (status != 'ok') return failed(response);
       channel.joined = true;
       room.state = _RoomState.joined;
-      room.attempt = 0;
+      // Hitungan backoff room baru di-reset setelah 30 dtk tetap tergabung.
+      _cancel(room.stable);
+      room.stable = _later(const Duration(seconds: 30), () => room.attempt = 0);
     });
     room.channel = channel;
     channel.onClosed = () {
@@ -636,6 +741,13 @@ class PhoenixRealtimeClient {
       channel.handlers[event] = (msg) {
         final payload = msg['payload'];
         if (payload == null || msg['user'] == null) return;
+        // Gateway ikut mengirim typing kita sendiri (SPEC D6): buang.
+        final own = ownUser?.call();
+        if (kind == 't' &&
+            own != null &&
+            msg['user'].toString().toLowerCase() == own.toLowerCase()) {
+          return;
+        }
         _updates.add(QMqttMessage(topicOf(msg, kind), payload.toString()));
       };
     }
@@ -651,12 +763,14 @@ class PhoenixRealtimeClient {
     };
   }
 
-  void _roomRetry(_Room room, int gen) {
+  void _roomRetry(_Room room, int gen, {Duration? atLeast, Duration? exactly}) {
     if (gen != _generation || !identical(_rooms[room.id], room)) return;
     room.state = _RoomState.idle;
     if (!_desiredRooms.contains(room.id)) return;
-    final delay = phoenixBackoffDelay(room.attempt, _random.nextDouble);
+    var delay = exactly ?? phoenixBackoffDelay(room.attempt, _random.nextDouble);
+    if (atLeast != null && atLeast > delay) delay = atLeast;
     room.attempt++;
+    _log('room ${room.id} retry in ${delay.inMilliseconds} ms');
     room.timer = _later(delay, () {
       room.timer = null;
       _ensureRoom(room.id);
@@ -689,6 +803,7 @@ class PhoenixRealtimeClient {
       _tokenNotFound.close(),
       _roomLeft.close(),
       _connection.close(),
+      _authFailed.close(),
     ]);
   }
 }
