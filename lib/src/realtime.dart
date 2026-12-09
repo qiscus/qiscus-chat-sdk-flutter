@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:async/async.dart';
 import 'package:dio/dio.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' show protected;
-import 'package:mqtt_client/mqtt_client.dart';
 
 import 'core.dart';
 import 'domain/domains.dart';
@@ -13,52 +12,42 @@ import 'impls/message/on-message-delivered-impl.dart';
 import 'impls/message/on-message-read-impl.dart';
 import 'impls/message/on-message-received-impl.dart';
 import 'impls/message/on-message-updated-impl.dart';
-import 'impls/mqtt-impls.dart';
+import 'impls/mqtt-impls.dart' show QMqttMessage;
 import 'impls/room/on-room-cleared.dart';
 import 'impls/sync.dart' show QRealtimeEvent;
-import 'realtime/merge.dart';
 export 'realtime/merge.dart' show mergeRealtimeUpdates;
-import 'realtime/sync_adapter.dart';
+import 'realtime/adapter.dart' show QRealtimeState;
+import 'realtime/coordinator.dart';
 import 'impls/user/on-user-presence-impl.dart';
 import 'impls/user/on-user-typing-impl.dart';
 
 mixin QRealtimeService {
-  MqttClient get mqtt;
   Storage get storage;
   Dio get dio;
 
-  late final Stream<QMqttMessage> _mqttUpdates =
-      mqttUpdates().map((s) => s.transform(mqttExpandTransformer)).run(mqtt);
-
-  /// Event dari gateway Phoenix, sudah berbentuk [QMqttMessage] bertopic gaya
-  /// MQTT. Tidak pernah emit selama mode `mqtt` (default).
+  /// Pemilik tunggal mode realtime dan semua adapter (mqtt, phoenix, sync).
   @protected
-  final StreamController<QMqttMessage> phoenixUpdates$ =
-      StreamController<QMqttMessage>.broadcast(sync: true);
+  late final RealtimeCoordinator coordinator = RealtimeCoordinator(
+    storage: storage,
+    dio: dio,
+    logger: Logger(storage),
+    errors: realtimeErrors$,
+    loadConfig: loadRealtimeConfig,
+    onMessage: (m) => syncMessageSubs?.add(m),
+    onEvent: syncEventSubs$.add,
+  );
 
-  /// `true` selama klien Phoenix berjalan; mengaktifkan dedupe lintas sumber
-  /// pada mode `both`. Selalu `false` pada mode `mqtt`.
+  /// Baca ulang `/sdk/config` ke storage; diisi oleh SDK.
   @protected
-  bool Function() isPhoenixActive = () => false;
+  Future<void> loadRealtimeConfig() async {}
 
   /// `true` bila socket Phoenix tersambung dan `user:me` sudah di-join.
   @protected
-  bool Function() isPhoenixConnected = () => false;
+  bool isPhoenixConnected() =>
+      coordinator.phoenixOrNull?.state == QRealtimeState.connected;
 
-  /// Gabungan jalur MQTT dan Phoenix untuk semua stream event realtime.
-  /// Pada mode `mqtt` hanya meneruskan event MQTT apa adanya.
-  late final Stream<QMqttMessage> _realtimeUpdates = mergeRealtimeUpdates(
-    _mqttUpdates,
-    phoenixUpdates$.stream,
-    dedupeActive: () => isPhoenixActive(),
-  );
-
-  // mqtt_client snapshots callbacks at connect. Initialize only the bridge,
-  // leaving application message/receipt/typing streams lazy.
-  @protected
-  void initializeMqttUpdates() {
-    _mqttUpdates;
-  }
+  /// Gabungan semua adapter push untuk semua stream event realtime.
+  late final Stream<QMqttMessage> _realtimeUpdates = coordinator.pushEvents;
 
   /// Kegagalan pada jalur sinkronisasi REST - jalur cadangan yang dipakai saat
   /// koneksi realtime tidak mengirimkan apa pun.
@@ -94,33 +83,13 @@ mixin QRealtimeService {
     _sentMessageIds.add(messageId);
   }
 
-  Duration _interval() {
-    if (storage.token == null) return storage.syncInterval;
-    if (isPhoenixConnected()) return storage.syncIntervalWhenConnected;
-    return mqtt.connectionStatus?.state == MqttConnectionState.connected
-        ? storage.syncIntervalWhenConnected
-        : storage.syncInterval;
-  }
-
   /// Tujuan hasil sync publik (`synchronize()`); diisi oleh SDK.
   @protected
   StreamController<QMessage>? get syncMessageSubs => null;
 
-  /// Adapter sync: loop polling, `synchronize`, `synchronizeEvent`, `syncNow`.
-  @protected
-  late final SyncRealtimeAdapter syncAdapter = SyncRealtimeAdapter(
-    storage: storage,
-    dio: dio,
-    logger: Logger(storage),
-    errors: realtimeErrors$,
-    interval: _interval,
-    onMessage: (m) => syncMessageSubs?.add(m),
-    onEvent: syncEventSubs$.add,
-  );
+  Stream<QMessage> _synchronize() => coordinator.sync.messages;
 
-  Stream<QMessage> _synchronize() => syncAdapter.messages;
-
-  Stream<QRealtimeEvent> _synchronizeEvent() => syncAdapter.events;
+  Stream<QRealtimeEvent> _synchronizeEvent() => coordinator.sync.events;
 
   Stream<QMessage> getMessageReceivedStream({
     required StreamController<QMessage> messageReceivedSubs$,
