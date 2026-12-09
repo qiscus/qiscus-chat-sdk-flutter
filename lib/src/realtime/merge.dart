@@ -85,12 +85,15 @@ class RealtimeMerger {
         final t = now();
         final prev = _recent[key];
         if (prev != null &&
-            prev.source != source &&
+            !prev.sources.contains(source) &&
             t.difference(prev.at) < window) {
-          _recent.remove(key);
+          // Salinan dari sumber lain: buang. Catatan dihapus setelah semua
+          // sumber terlihat, supaya sumber ke-3 juga tidak lolos.
+          prev.sources.add(source);
+          if (prev.sources.length >= _sources.length) _recent.remove(key);
           return;
         }
-        _recent[key] = _Recent(source, t);
+        _recent[key] = _Recent({source}, t);
         if (_recent.length > 500) {
           _recent.removeWhere((_, v) => t.difference(v.at) >= window);
         }
@@ -103,9 +106,9 @@ class RealtimeMerger {
 }
 
 class _Recent {
-  const _Recent(this.source, this.at);
+  const _Recent(this.sources, this.at);
 
-  final String source;
+  final Set<String> sources;
   final DateTime at;
 }
 

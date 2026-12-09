@@ -1,5 +1,21 @@
 # Unreleased
 
+- refactor realtime into three adapters (`mqtt`, `sync`, `phoenix`) behind a
+  `RealtimeCoordinator`. `sync` is always on; `mqtt` and `phoenix` are push
+  adapters chosen from `/sdk/config`. For `phoenix`/`unknown` without
+  `realtime_url`, MQTT is used only when `enable_realtime` is true and the
+  broker is not `realtime-disabled.invalid`, otherwise sync only.
+  `QiscusSDK.mqtt` is deprecated
+- phoenix wire spec rev 2: backoff 1, 2, 5, 10, 30 s x 0.5..1.0 (200..5000 ms
+  after a live socket closes), 10 s socket/token timeouts, `realtime_token`
+  403 stops the reconnect loop and emits `QError(statusCode: 403)` on
+  `realtimeErrors$`, `bye` handling, room join refusal reasons, own typing
+  echo dropped, tokens redacted from SDK logs, config reload retry 2, 5, 10,
+  30, 60 s
+- `phoenix` mode now reports one `QError` per unsupported feature (presence,
+  custom events) per login session. Online presence rev 2 is not yet
+  implemented (no-op in phoenix mode)
+
 - add opt-in qismo-realtime (Phoenix Channels) transport. `/sdk/config` may
   now return `realtime_transport` (`mqtt` | `both` | `phoenix`) and
   `realtime_url`. A missing or unknown value means `mqtt`: behaviour is

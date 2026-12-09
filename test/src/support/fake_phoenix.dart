@@ -21,6 +21,9 @@ class FakePhoenixTransport implements PhoenixTransport {
   /// Topic yang `phx_join`-nya tidak dijawab sama sekali (timeout).
   final ignoreJoin = <String>{};
 
+  /// Isi `response` untuk join yang ditolak, mis. `{'reason': 'room_cap'}`.
+  final joinResponse = <String, Map<String, Object>>{};
+
   /// `false` = heartbeat tidak dijawab (server diam).
   bool answerHeartbeat = true;
 
@@ -63,13 +66,15 @@ class FakePhoenixConnection implements PhoenixConnection {
       _joinRefs[topic] = joinRef!;
       if (_transport.ignoreJoin.contains(topic)) return;
       final ok = !_transport.rejectJoin.contains(topic);
-      _reply(joinRef, ref!, topic, ok ? 'ok' : 'error');
+      _reply(joinRef, ref!, topic, ok ? 'ok' : 'error',
+          _transport.joinResponse[topic] ?? const {});
     } else if (event == 'heartbeat' && _transport.answerHeartbeat) {
       _reply(null, ref!, 'phoenix', 'ok');
     }
   }
 
-  void _reply(String? joinRef, String ref, String topic, String status) {
+  void _reply(String? joinRef, String ref, String topic, String status,
+      [Map<String, Object> response = const {}]) {
     scheduleMicrotask(() {
       if (!_incoming.isClosed) {
         _incoming.add(jsonEncode([
@@ -77,7 +82,7 @@ class FakePhoenixConnection implements PhoenixConnection {
           ref,
           topic,
           'phx_reply',
-          {'status': status, 'response': <String, Object>{}},
+          {'status': status, 'response': response},
         ]));
       }
     });
