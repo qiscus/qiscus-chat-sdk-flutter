@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -69,6 +70,30 @@ void main() {
       expect(late.closed, isTrue);
       client.dispose();
     });
+  });
+
+  test(
+      'the production transport hands a late socket to the client, which '
+      'closes it', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final serverSideClosed = Completer<void>();
+    server.listen((request) async {
+      // jawab upgrade setelah client menyerah
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      final socket = await WebSocketTransformer.upgrade(request);
+      socket.listen((_) {}, onDone: serverSideClosed.complete);
+    });
+    final client = PhoenixRealtimeClient(
+      url: () => 'ws://127.0.0.1:${server.port}',
+      fetchSocketToken: () async => 'tok',
+      fetchRoomToken: (id) async => 'room-tok',
+      openTimeout: const Duration(milliseconds: 100),
+    );
+    addTearDown(client.dispose);
+    client.start();
+    await serverSideClosed.future.timeout(const Duration(seconds: 5));
+    expect(client.connected, isFalse);
   });
 
   test('a client without a usable url does not connect', () {

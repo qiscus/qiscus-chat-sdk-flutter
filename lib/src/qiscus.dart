@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:fpdart/fpdart.dart';
 import 'package:mqtt_client/mqtt_client.dart'
     show MqttClient, MqttConnectionState;
@@ -68,6 +69,7 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
 
   /// Hanya untuk test: ganti transport WebSocket Phoenix dan waktu tunggu.
   /// Harus dipanggil sebelum adapter Phoenix pertama dibuat.
+  @visibleForTesting
   void debugConfigureRealtime({
     PhoenixTransport? transport,
     Random? random,

@@ -30,8 +30,9 @@ class WebSocketPhoenixTransport implements PhoenixTransport {
 
   @override
   Future<PhoenixConnection> connect(Uri uri) async {
-    final socket = await WebSocket.connect(uri.toString())
-        .timeout(const Duration(seconds: 10)); // SPEC L4
+    // Tanpa `.timeout` di sini: batas 10 s (SPEC L4) dipasang klien
+    // (`openTimeout`), yang juga menutup socket yang terlambat terbuka.
+    final socket = await WebSocket.connect(uri.toString());
     return _IoPhoenixConnection(socket);
   }
 }

@@ -294,6 +294,9 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 300));
         expect(f.gateway.connects, isEmpty);
         expect(f.count('realtime_token'), 0);
+        // URL tidak valid = URL kosong: tidak ada gateway, MQTT dipakai.
+        expect(f.sdk.realtimeMode, RealtimeMode.mqtt);
+        expect(f.sdk.activeRealtimeAdapters, isNot(contains('phoenix')));
       });
     }
 

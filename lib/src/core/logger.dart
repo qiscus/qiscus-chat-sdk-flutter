@@ -16,13 +16,12 @@ class Logger {
 
   /// Token tidak boleh masuk log (SPEC S1): `token=...` di URL dan
   /// `"token":"..."` di body.
-  static const _keys =
-      r'(?:[\w-]*token|authorization|password|secret|api[_-]?key)';
+  static const _keys = r'(?:token|authorization|password|secret|api[_-]?key)';
   static final _quoted = RegExp(
       '(["\x27]?$_keys["\x27]?\\s*[:=]\\s*["\x27])[^"\x27]*',
       caseSensitive: false);
   static final _bare = RegExp(
-      '(["\x27]?$_keys["\x27]?\\s*[:=]\\s*)(?!["\x27])[^\\s"\x27&,}\\]]+',
+      '(["\x27]?$_keys["\x27]?\\s*[:=]\\s*)(?!["\x27])(?:(?:bearer|basic)\\s+)?[^\\s"\x27&,}\\]]+',
       caseSensitive: false);
 
   /// Apakah [key] (nama header/field) membawa rahasia.
@@ -50,9 +49,16 @@ class Logger {
     return value;
   }
 
+  static final _bearer =
+      RegExp(r'\b(bearer\s+)[\w.~+/=-]{8,}', caseSensitive: false);
+
+  /// Redaksi teks bebas. Tidak mengurai JSON yang tersimpan sebagai string
+  /// (mis. isi `extras`/`payload`): hanya pola `key: nilai` / `key=nilai`
+  /// dan nilai `Bearer ...`.
   static String redact(String text) => text
       .replaceAllMapped(_quoted, (m) => '${m[1]}***')
-      .replaceAllMapped(_bare, (m) => '${m[1]}***');
+      .replaceAllMapped(_bare, (m) => '${m[1]}***')
+      .replaceAllMapped(_bearer, (m) => '${m[1]}***');
 
   void log(String str) {
     if (enabled) print(redact(str));

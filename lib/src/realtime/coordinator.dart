@@ -97,13 +97,21 @@ class RealtimeCoordinator {
 
   // ---- mode ---------------------------------------------------------------
 
-  /// `mqtt` bila field tidak ada, tidak dikenal, `realtime_url` kosong, atau
+  /// `mqtt` bila field tidak ada, tidak dikenal, `realtime_url` kosong atau
+  /// tidak valid (bukan `wss://`), atau
   /// `enableRealtimeGateway: false`.
   RealtimeMode get mode {
     if (!storage.enableRealtimeGateway) return RealtimeMode.mqtt;
-    if (storage.realtimeUrl.isEmpty) return RealtimeMode.mqtt;
+    if (!_gatewayUrlUsable) return RealtimeMode.mqtt;
     return parseRealtimeMode(storage.realtimeTransport);
   }
+
+  /// `realtime_url` yang tidak valid (bukan wss, userinfo/query/fragment)
+  /// diperlakukan sama dengan kosong: tidak ada gateway.
+  bool get _gatewayUrlUsable =>
+      validGatewayUrl(storage.realtimeUrl.trim(),
+          allowInsecure: _allowInsecureGateway) !=
+      null;
 
   bool get _mqttAllowed =>
       storage.isRealtimeEnabled &&
@@ -115,7 +123,7 @@ class RealtimeCoordinator {
       return {if (_mqttAllowed) 'mqtt'};
     }
     final raw = storage.realtimeTransport;
-    final urlOk = storage.realtimeUrl.isNotEmpty;
+    final urlOk = _gatewayUrlUsable;
     // `unknown` / `phoenix` tanpa URL: tidak ada gateway. MQTT hanya bila
     // server tidak mematikannya (`enable_realtime`, SPEC checklist #4).
     if (raw == 'unknown') return {if (_mqttAllowed) 'mqtt'};

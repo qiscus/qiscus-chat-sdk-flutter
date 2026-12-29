@@ -19,6 +19,28 @@ void main() {
           '{password: ***, name: bob}');
     });
 
+    test('Bearer values are redacted whole', () {
+      expect(Logger.redact('authorization: Bearer $jwt'), 'authorization: ***');
+      expect(Logger.redact('sent Bearer $jwt to x'), 'sent Bearer *** to x');
+    });
+
+    test('long text without separators stays linear', () {
+      final inputs = [
+        'a' * 50000,
+        'realtime_' * 6000,
+        'token' * 10000,
+        'token ' * 8000,
+        ' ' * 50000,
+        'a-' * 25000,
+      ];
+      for (final text in inputs) {
+        final watch = Stopwatch()..start();
+        Logger.redact(text);
+        expect(watch.elapsedMilliseconds, lessThan(1000),
+            reason: 'input starts with ${text.substring(0, 10)}');
+      }
+    });
+
     test('keeps ordinary text', () {
       const text = 'QRealtime(phoenix) -> socket token failed (status 403)';
       expect(Logger.redact(text), text);

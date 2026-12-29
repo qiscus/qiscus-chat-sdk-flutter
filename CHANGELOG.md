@@ -49,13 +49,18 @@
   connect to the gateway (`ws://` only through
   `debugConfigureRealtime(allowInsecureGateway: true)`); a custom event queue
   for a room that never joins is dropped after the 5 s TTL and the room is
-  released; a WebSocket that opens after the open timeout is closed; debug
-  logs no longer contain emails or frame contents
+  released; a WebSocket that opens after the open timeout is closed (the
+  timeout now lives only in the client, not inside the transport); realtime
+  debug logs no longer contain emails or frame contents; an invalid
+  `realtime_url` is treated like an empty one (no gateway, MQTT as fallback)
 - tokens are redacted from SDK debug logs per key (`qiscus-sdk-token`,
   `token`, `identity_token`, `password`, `authorization`, ...) in log lines,
   the logged curl command and the verbose HTTP log; the verbose HTTP log is
   now `RedactedDioLogger` instead of `PrettyDioLogger` (one entry per message,
-  no table drawing)
+  no table drawing); the `pretty_dio_logger` dependency is removed. Free-text
+  redaction only covers `key: value` / `key=value` and `Bearer ...` values;
+  JSON stored inside a string (e.g. `extras`) is not parsed. The curl log still
+  shows `qiscus-sdk-user-id` and login bodies still carry the user email
 
 - add opt-in qismo-realtime (Phoenix Channels) transport. `/sdk/config` may
   now return `realtime_transport` (`mqtt` | `both` | `phoenix`) and

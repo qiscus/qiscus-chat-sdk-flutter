@@ -337,16 +337,8 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
   /// `results.url` dan `realtime_url` hanya dipakai bila wss tanpa userinfo,
   /// query, fragment (SPEC §2.1); `results.url` yang ditolak jatuh ke
   /// `realtime_url`, yang ditolak juga berarti tidak ada gateway.
-  String? _validGatewayUrl(Object? value) {
-    if (value is! String) return null;
-    final uri = Uri.tryParse(value);
-    if (uri == null || uri.host.isEmpty) return null;
-    final okScheme =
-        uri.scheme == 'wss' || (allowInsecureGateway && uri.scheme == 'ws');
-    if (!okScheme) return null;
-    if (uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment) return null;
-    return value;
-  }
+  String? _validGatewayUrl(Object? value) =>
+      validGatewayUrl(value, allowInsecure: allowInsecureGateway);
 
   /// Token socket/room dari sdk-api. Gagal (mis. 403 setelah token user
   /// direset) dilempar sebagai [PhoenixTokenException]; klien Phoenix lalu
@@ -378,6 +370,18 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
       );
     }
   }
+}
+
+/// `wss://` tanpa userinfo, query, fragment (SPEC §2.1/S6); `ws://` hanya bila
+/// [allowInsecure] (test). Selain itu null.
+String? validGatewayUrl(Object? value, {bool allowInsecure = false}) {
+  if (value is! String) return null;
+  final uri = Uri.tryParse(value);
+  if (uri == null || uri.host.isEmpty) return null;
+  final okScheme = uri.scheme == 'wss' || (allowInsecure && uri.scheme == 'ws');
+  if (!okScheme) return null;
+  if (uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment) return null;
+  return value;
 }
 
 class _QueuedEvent {
