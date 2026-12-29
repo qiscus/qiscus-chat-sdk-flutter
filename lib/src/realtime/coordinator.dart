@@ -6,7 +6,8 @@ import 'package:mqtt_client/mqtt_client.dart'
     show MqttClient, MqttConnectionState;
 
 import '../core.dart';
-import '../core/phoenix.dart' show WebSocketPhoenixTransport;
+import '../core/phoenix.dart'
+    show PhoenixCustomEvent, WebSocketPhoenixTransport;
 import '../domain/domains.dart';
 import '../impls/mqtt-impls.dart' show QMqttMessage;
 import '../impls/sync.dart' show QRealtimeEvent;
@@ -55,7 +56,15 @@ class RealtimeCoordinator {
   final _stateSubs = <String, StreamSubscription<QRealtimeState>>{};
   final _merger = RealtimeMerger();
   final _openRooms = <int, QChatRoom>{};
-  final _unsupportedWarned = <String>{};
+
+  /// Langganan custom event per room: satu stream keluaran yang tetap hidup
+  /// saat transport berganti; sumber MQTT/gateway ditempel dan dilepas.
+  final _customSubs = <int, _CustomSub>{};
+  final _customDedupe = CustomEventDeduper();
+  final _presenceWatches = <String>{};
+  final _presenceOnMqtt = <String>{};
+  final _customEventCtl =
+      StreamController<PhoenixCustomEvent>.broadcast(sync: true);
   Timer? _configReloadTimer;
 
   PhoenixTransport _transport = const WebSocketPhoenixTransport();
@@ -140,7 +149,12 @@ class RealtimeCoordinator {
     );
     adapter.onResync.listen((_) => sync.syncNow().ignore());
     adapter.onConfigReloadNeeded.listen((_) => scheduleConfigReload());
-    adapter.onRoomLeft.listen(_openRooms.remove);
+    adapter.onRoomLeft.listen((id) {
+      _openRooms.remove(id);
+      // Seperti sdk-js: room hilang = langganan custom event dilupakan.
+      _dropCustomSub(id);
+    });
+    adapter.customEvents.listen(_customEventCtl.add);
     return adapter;
   }
 
@@ -194,7 +208,9 @@ class RealtimeCoordinator {
     }
     final mqtt = mqttOrNull;
     if (mqtt != null) return mqtt.connectionState;
-    return phoenix != null && phoenix.client.running && phoenix.client.hasConnected
+    return phoenix != null &&
+            phoenix.client.running &&
+            phoenix.client.hasConnected
         ? MqttConnectionState.disconnecting
         : MqttConnectionState.disconnected;
   }
@@ -202,7 +218,8 @@ class RealtimeCoordinator {
   // ---- set adapter --------------------------------------------------------
 
   /// Samakan set adapter dengan config. `true` bila ada yang berubah.
-  bool _apply({bool startNew = true}) => _applySet(startNew: startNew).isNotEmpty;
+  bool _apply({bool startNew = true}) =>
+      _applySet(startNew: startNew).isNotEmpty;
 
   /// Seperti [_apply]; mengembalikan nama adapter yang baru masuk atau
   /// keluar.
@@ -219,6 +236,7 @@ class RealtimeCoordinator {
     for (final name in entering) {
       _enter(name, start: startNew);
     }
+    _syncFeatureSubscriptions();
     return {...leaving, ...entering};
   }
 
@@ -243,6 +261,16 @@ class RealtimeCoordinator {
     for (final room in _openRooms.values.toList()) {
       adapter.subscribeRoom(room);
     }
+    if (adapter is PhoenixRealtimeAdapter) {
+      if (mode != RealtimeMode.mqtt) {
+        for (final id in _customSubs.keys) {
+          adapter.acquireRoom(id, 'event');
+        }
+      }
+      for (final user in _presenceWatches) {
+        adapter.watchPresence(user);
+      }
+    }
     adapter.start();
   }
 
@@ -259,7 +287,11 @@ class RealtimeCoordinator {
     _configReloadTimer?.cancel();
     _configReloadTimer = null;
     _openRooms.clear();
-    _unsupportedWarned.clear(); // satu QError per fitur per sesi login
+    for (final id in _customSubs.keys.toList()) {
+      _dropCustomSub(id);
+    }
+    _presenceWatches.clear();
+    _presenceOnMqtt.clear();
     for (final name in _active.toList()) {
       _leave(name);
     }
@@ -321,8 +353,8 @@ class RealtimeCoordinator {
   Duration _configDelay(int attempt) {
     // Pemicu awal (`transport_changed`): tunggu 0..5 dtk.
     if (attempt == 0) return _configReloadDelay();
-    final step = _configRetrySteps[
-        min(attempt - 1, _configRetrySteps.length - 1)];
+    final step =
+        _configRetrySteps[min(attempt - 1, _configRetrySteps.length - 1)];
     final factor = 0.5 + (_random ?? _defaultRandom).nextDouble() * 0.5;
     return Duration(milliseconds: (step * 1000 * factor).round());
   }
@@ -390,50 +422,155 @@ class RealtimeCoordinator {
     await mqttOrNull?.publishTyping(roomId, isTyping);
   }
 
-  // ---- fitur khusus MQTT --------------------------------------------------
+  // ---- custom event & presence --------------------------------------------
 
-  /// Adapter MQTT untuk fitur khusus MQTT (custom event, presence). Dibuat
-  /// bila perlu selama mode bukan `phoenix`, seperti perilaku lama.
+  /// Adapter MQTT untuk custom event dan presence. Dibuat bila perlu selama
+  /// mode bukan `phoenix`, seperti perilaku lama.
   MqttRealtimeAdapter? get _featureMqtt =>
       mode == RealtimeMode.phoenix ? null : (_mqtt ??= _newMqtt());
 
-  /// `true` bila fitur MQTT-only tidak tersedia karena hanya gateway aktif;
-  /// dicatat sekali di log (perilaku lama).
-  bool _unsupported(String feature) {
-    if (mode != RealtimeMode.phoenix) return false;
-    if (_unsupportedWarned.add(feature)) {
-      logger.log('QRealtime(phoenix) -> $feature is not supported by the '
-          'realtime gateway; ignored');
-      errors.add(QError('$feature is not supported in phoenix realtime mode'));
-    }
-    return true;
-  }
-
+  /// Custom event: `mqtt` persis seperti dulu; `phoenix` lewat `custom_event`
+  /// pada channel room; `both` publish di KEDUA transport (README gateway:
+  /// event tidak disilangkan antar transport). Pada Phoenix kegagalan hanya
+  /// dicatat di log dan tidak dilempar (seperti sdk-js); pada `both` Phoenix
+  /// tidak mengantre (MQTT sudah membawa, salinan telat hanya duplikat).
   Future<void> publishCustomEvent(int roomId, Json payload) async {
-    if (_unsupported('custom events')) return;
-    await _featureMqtt?.publishCustomEvent(roomId, payload);
+    final m = mode;
+    if (m != RealtimeMode.mqtt) {
+      final adapter = phoenixOrNull;
+      if (adapter == null) {
+        _log('custom event not sent on the gateway: adapter not active');
+      } else {
+        adapter
+            .publishCustomEvent(roomId, payload,
+                queue: m == RealtimeMode.phoenix,
+                reportUnsupported: m == RealtimeMode.phoenix)
+            .ignore();
+      }
+    }
+    if (m != RealtimeMode.phoenix) {
+      await _featureMqtt?.publishCustomEvent(roomId, payload);
+    }
   }
 
+  /// Satu stream per langganan; MQTT dan gateway menempel sesuai mode dan
+  /// dipasang ulang saat mode berubah ([_syncFeatureSubscriptions]) tanpa
+  /// memutus stream. Payload gateway `{sender, data}` dibuka menjadi
+  /// `data`: itulah map yang dipublish klien Flutter lain lewat MQTT.
   Stream<Json> subscribeCustomEvent(int roomId) async* {
-    if (_unsupported('custom events')) return;
-    final m = _featureMqtt;
-    if (m == null) return;
-    yield* m.subscribeCustomEvent(roomId);
+    var sub = _customSubs[roomId];
+    if (sub == null) {
+      final created = _CustomSub(roomId);
+      sub = created;
+      _customSubs[roomId] = created;
+      created.gateway =
+          _customEventCtl.stream.where((e) => e.roomId == roomId).listen((e) {
+        final data = e.payload['data'];
+        if (data is Map) {
+          _deliverCustom(created, 'phoenix', data.cast<String, Object?>());
+        }
+      });
+    }
+    _syncCustomSub(sub);
+    yield* sub.controller.stream;
   }
 
-  void unsubscribeCustomEvent(int roomId) =>
-      _featureMqtt?.unsubscribeCustomEvent(roomId);
+  void _deliverCustom(_CustomSub sub, String source, Json event) {
+    // MQTT dari sdk lain membungkus {sender, data}; dari Flutter polos.
+    final Object? key =
+        (event.containsKey('data') && event.containsKey('sender'))
+            ? event['data']
+            : event;
+    if (_customDedupe.isCrossTransportCopy(sub.roomId, key, source)) return;
+    if (!sub.controller.isClosed) sub.controller.add(event);
+  }
 
+  void _syncCustomSub(_CustomSub sub) {
+    final m = mode;
+    if (m == RealtimeMode.phoenix) {
+      sub.mqtt?.cancel().ignore();
+      sub.mqtt = null;
+    } else if (sub.mqtt == null) {
+      sub.mqtt = _featureMqtt?.subscribeCustomEvent(sub.roomId).listen(
+          (d) => _deliverCustom(sub, 'mqtt', d),
+          onError: sub.controller.addError);
+    }
+    final adapter = phoenixOrNull;
+    if (adapter != null) {
+      if (m == RealtimeMode.mqtt) {
+        adapter.releaseRoom(sub.roomId, 'event');
+      } else {
+        adapter.acquireRoom(sub.roomId, 'event');
+      }
+    }
+  }
+
+  void _dropCustomSub(int roomId) {
+    final sub = _customSubs.remove(roomId);
+    if (sub == null) return;
+    sub.gateway?.cancel().ignore();
+    sub.mqtt?.cancel().ignore();
+    sub.controller.close().ignore();
+  }
+
+  /// Setelah set adapter berubah: tempelkan lagi langganan custom event dan
+  /// presence ke transport yang baru.
+  void _syncFeatureSubscriptions() {
+    for (final sub in _customSubs.values.toList()) {
+      _syncCustomSub(sub);
+    }
+    if (mode == RealtimeMode.phoenix) {
+      _presenceOnMqtt.clear();
+    } else {
+      final m = _featureMqtt;
+      for (final user in _presenceWatches.difference(_presenceOnMqtt)) {
+        m?.subscribeUserOnlinePresence(user);
+        _presenceOnMqtt.add(user);
+      }
+    }
+  }
+
+  void unsubscribeCustomEvent(int roomId) {
+    _dropCustomSub(roomId);
+    _featureMqtt?.unsubscribeCustomEvent(roomId);
+    phoenixOrNull?.releaseRoom(roomId, 'event');
+  }
+
+  /// Presence: gateway menurunkannya dari `user:me`, jadi klien tidak
+  /// mem-publish apa pun di Phoenix. Pada `both` hanya MQTT yang dipublish
+  /// (klien ini sudah terlihat online di gateway lewat `user:me`).
   Future<void> publishOnlinePresence(bool isOnline) async {
-    if (_unsupported('presence')) return;
+    if (mode == RealtimeMode.phoenix) return;
     await _featureMqtt?.publishOnlinePresence(isOnline);
   }
 
+  /// `phoenix`: watcher `presence:<userId>`, hasil dipetakan ke topic
+  /// `u/<userId>/s` sehingga `onUserOnlinePresence` tidak berubah. `both`:
+  /// kedua sumber (dedupe oleh merger). `mqtt`: seperti dulu. Langganan
+  /// diputar ulang ke transport baru saat mode berubah.
   void subscribeUserOnlinePresence(String userId) {
-    if (_unsupported('presence')) return;
-    _featureMqtt?.subscribeUserOnlinePresence(userId);
+    _presenceWatches.add(userId);
+    phoenixOrNull?.watchPresence(userId);
+    final m = _featureMqtt;
+    if (m != null) {
+      m.subscribeUserOnlinePresence(userId);
+      _presenceOnMqtt.add(userId);
+    }
   }
 
-  void unsubscribeUserOnlinePresence(String userId) =>
-      _featureMqtt?.unsubscribeUserOnlinePresence(userId);
+  void unsubscribeUserOnlinePresence(String userId) {
+    _presenceWatches.remove(userId);
+    _presenceOnMqtt.remove(userId);
+    phoenixOrNull?.unwatchPresence(userId);
+    _featureMqtt?.unsubscribeUserOnlinePresence(userId);
+  }
+}
+
+class _CustomSub {
+  _CustomSub(this.roomId);
+
+  final int roomId;
+  final controller = StreamController<Json>.broadcast();
+  StreamSubscription<PhoenixCustomEvent>? gateway;
+  StreamSubscription<Json>? mqtt;
 }

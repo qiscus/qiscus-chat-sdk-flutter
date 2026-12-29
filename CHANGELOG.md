@@ -1,4 +1,4 @@
-# Unreleased
+# 2.4.0
 
 - refactor realtime into three adapters (`mqtt`, `sync`, `phoenix`) behind a
   `RealtimeCoordinator`. `sync` is always on; `mqtt` and `phoenix` are push
@@ -12,9 +12,75 @@
   `realtimeErrors$`, `bye` handling, room join refusal reasons, own typing
   echo dropped, tokens redacted from SDK logs, config reload retry 2, 5, 10,
   30, 60 s
-- `phoenix` mode now reports one `QError` per unsupported feature (presence,
-  custom events) per login session. Online presence rev 2 is not yet
-  implemented (no-op in phoenix mode)
+- online presence and custom room events now work in `phoenix` and `both`
+  mode (they were no-ops with one `QError` per feature in `phoenix`).
+  Presence: `subscribeUserOnlinePresence(id)` joins `presence:<id>` and the
+  gateway `presence` push (`user`, `online`, `ts`) is mapped to the
+  existing `onUserOnlinePresence` stream (`QUserPresence`, `lastSeen` =
+  `ts`); `unsubscribeUserOnlinePresence` leaves it. A join refused with
+  `presence_disabled` is not retried on that socket and raises no error.
+  `publishOnlinePresence` is a no-op in `phoenix` (the gateway derives
+  presence from `user:me`) and publishes on MQTT only in `both`; in `both`
+  the same state seen on both transports within 3 s is delivered once.
+  Custom events (same flow as sdk-js): `publishCustomEvent` pushes
+  `custom_event` `{data}` on `room:<id>`; it never throws for gateway
+  failures (`too_large`, `rate_limited`, `bad_payload`, `unavailable`,
+  `unsupported` are only logged). If the room is not joined yet the event is
+  queued (max 10 per room, oldest dropped, one push per 200 ms, 5 s TTL) and
+  the room is joined for it, then released once the queue is empty (the room
+  stays joined while a chat room or a custom event subscription uses it). In
+  `both` it is sent on both transports and is not queued for the gateway.
+  `subscribeCustomEvent` yields the map the peer published (the gateway's
+  `{sender, data}` is unwrapped to `data`); in `both` a copy from the other
+  transport is dropped (key: room + canonical JSON of the data, 5 s). The
+  custom event and presence subscriptions are kept across a transport change
+  (`phoenix` <-> `mqtt`/`both`) and the same stream keeps delivering. A
+  `room_left` from the gateway drops that room's custom event subscription.
+  Presence channels are joined one at a time (SPEC 4.4); after
+  `presence_disabled` no more presence joins until the next socket. In
+  `phoenix` mode custom events need the gateway flag
+  (`CUSTOM_EVENTS_ENABLED`): when the gateway answers `unsupported` the app
+  is told once per SDK instance on `realtimeErrors# 2.4.0
+
+- refactor realtime into three adapters (`mqtt`, `sync`, `phoenix`) behind a
+  `RealtimeCoordinator`. `sync` is always on; `mqtt` and `phoenix` are push
+  adapters chosen from `/sdk/config`. For `phoenix`/`unknown` without
+  `realtime_url`, MQTT is used only when `enable_realtime` is true and the
+  broker is not `realtime-disabled.invalid`, otherwise sync only.
+  `QiscusSDK.mqtt` is deprecated
+- phoenix wire spec rev 2: backoff 1, 2, 5, 10, 30 s x 0.5..1.0 (200..5000 ms
+  after a live socket closes), 10 s socket/token timeouts, `realtime_token`
+  403 stops the reconnect loop and emits `QError(statusCode: 403)` on
+  `realtimeErrors$`, `bye` handling, room join refusal reasons, own typing
+  echo dropped, tokens redacted from SDK logs, config reload retry 2, 5, 10,
+  30, 60 s
+- online presence and custom room events now work in `phoenix` and `both`
+  mode (they were no-ops with one `QError` per feature in `phoenix`).
+  Presence: `subscribeUserOnlinePresence(id)` joins `presence:<id>` and the
+  gateway `presence` push (`user`, `online`, `ts`) is mapped to the
+  existing `onUserOnlinePresence` stream (`QUserPresence`, `lastSeen` =
+  `ts`); `unsubscribeUserOnlinePresence` leaves it. A join refused with
+  `presence_disabled` is not retried on that socket and raises no error.
+  `publishOnlinePresence` is a no-op in `phoenix` (the gateway derives
+  presence from `user:me`) and publishes on MQTT only in `both`; in `both`
+  the same state seen on both transports within 3 s is delivered once.
+  Custom events (same flow as sdk-js): `publishCustomEvent` pushes
+  `custom_event` `{data}` on `room:<id>`; it never throws for gateway
+  failures (`too_large`, `rate_limited`, `bad_payload`, `unavailable`,
+  `unsupported` are only logged). If the room is not joined yet the event is
+  queued (max 10 per room, oldest dropped, one push per 200 ms, 5 s TTL) and
+  the room is joined for it, then released once the queue is empty (the room
+  stays joined while a chat room or a custom event subscription uses it). In
+  `both` it is sent on both transports and is not queued for the gateway.
+  `subscribeCustomEvent` yields the map the peer published (the gateway's
+  `{sender, data}` is unwrapped to `data`); in `both` a copy from the other
+  transport is dropped (key: room + canonical JSON of the data, 5 s). The
+  custom event and presence subscriptions are kept across a transport change
+  (`phoenix` <-> `mqtt`/`both`) and the same stream keeps delivering. A
+  `room_left` from the gateway drops that room's custom event subscription.
+ (a `QError`, no room or
+  user ids); `publishCustomEvent` still completes normally. No notice in
+  `both`/`mqtt`. `mqtt` mode behaviour is unchanged
 
 - add opt-in qismo-realtime (Phoenix Channels) transport. `/sdk/config` may
   now return `realtime_transport` (`mqtt` | `both` | `phoenix`) and
@@ -28,11 +94,9 @@
   reconnects with exponential backoff (1s, x2, 30s cap) and a fresh token.
   The Phoenix client is a small hand written V2 serializer on `dart:io`
   `WebSocket`: no new dependency and no SDK constraint change
-- `phoenix` mode does not support presence, custom events or channel rooms
-  (not offered by the gateway): `publishOnlinePresence`,
-  `subscribeUserOnlinePresence`, `publishCustomEvent` and
-  `subscribeCustomEvent` are ignored there. `onConnected()`,
-  `onDisconnected()` and `onReconnecting()` follow the active transport
+- `phoenix` mode does not support channel rooms (not offered by the gateway).
+  `onConnected()`, `onDisconnected()` and `onReconnecting()` follow the
+  active transport
 - `setupWithCustomServer(enableRealtimeGateway: false)` keeps MQTT even when
   the server asks for Phoenix; `QiscusSDK.realtimeMode` shows the mode in use
 - fix `QError(QError(null))` when a request fails: `QError.from` now passes an

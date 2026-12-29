@@ -231,11 +231,16 @@ void main() {
       expect(c.mqttUp, isFalse);
       print('  fresh client started in phoenix: mqtt never connected');
 
-      // presence/custom event: no-op, tidak melempar.
+      // presence: no-op di phoenix. Custom event: gateway menjawab ok, atau
+      // QError bila flag CUSTOM_EVENTS_ENABLED belum nyala (unsupported).
       await a.sdk.publishOnlinePresence(isOnline: true);
-      await a.sdk.publishCustomEvent(roomId: room2.id, payload: {'x': 1});
-      expect(a.errors, isEmpty);
-      print('  presence/custom events no-op, no error');
+      try {
+        await a.sdk.publishCustomEvent(roomId: room2.id, payload: {'x': 1});
+        print('  presence no-op; custom event accepted by the gateway');
+      } on QError catch (error) {
+        expect(error.message, contains('unsupported'));
+        print('  presence no-op; custom events off on this gateway');
+      }
 
       // ---- room_left ----
       print('== room_left');

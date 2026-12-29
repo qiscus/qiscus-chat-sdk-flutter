@@ -293,35 +293,194 @@ void main() {
       expect(f.gateway.last.pushed('phx_leave', topic: 'room:1'), hasLength(1));
     });
 
-    test('presence and custom events are no-ops, one QError per feature '
-        'per login session', () async {
+    test(
+        'presence: watcher joins presence:<id>, maps to onUserOnlinePresence, '
+        'publishOnlinePresence is a no-op', () async {
       final f = await fixture(transport: 'phoenix');
       await f.login();
       await waitFor(() => f.phoenixConnected);
-      final clock = Stopwatch()..start();
-      for (var i = 0; i < 3; i++) {
-        await f.sdk.publishOnlinePresence(isOnline: true);
-        await f.sdk.publishCustomEvent(roomId: 1, payload: {'a': 1});
-        f.sdk.subscribeUserOnlinePresence('x');
-        expect(await f.sdk.subscribeCustomEvent(roomId: 1).toList(), isEmpty);
-      }
-      expect(clock.elapsed, lessThan(const Duration(seconds: 1)));
-      expect(f.broker.connections, 0);
-      await Future<void>.delayed(Duration.zero);
-      List<QError> only(String w) =>
-          f.realtimeErrors.where((e) => e.message.contains(w)).toList();
-      expect(only('presence'), hasLength(1));
-      expect(only('custom events'), hasLength(1));
+      final seen = <QUserPresence>[];
+      f.subscriptions.add(f.sdk.onUserOnlinePresence().listen(seen.add));
 
-      // Logout mereset: sesi baru boleh memperingatkan lagi.
-      await f.sdk.clearUser();
+      f.sdk.subscribeUserOnlinePresence('bob@x.com');
+      await waitFor(
+          () => f.gateway.last.joinedTopics.contains('presence:bob@x.com'));
+      f.gateway.last.push('presence:bob@x.com', 'presence',
+          {'user': 'bob@x.com', 'online': true, 'ts': 1700000000123});
+      f.gateway.last.push('presence:bob@x.com', 'presence',
+          {'user': 'bob@x.com', 'online': false, 'ts': 1700000009999});
+      await waitFor(() => seen.length == 2);
+      expect(seen[0].userId, 'bob@x.com');
+      expect(seen[0].isOnline, isTrue);
+      expect(
+          seen[0].lastSeen, DateTime.fromMillisecondsSinceEpoch(1700000000123));
+      expect(seen[1].isOnline, isFalse);
+
+      final before = f.gateway.last.sent.length;
+      await f.sdk.publishOnlinePresence(isOnline: true);
+      expect(f.gateway.last.sent.length, before,
+          reason: 'client sends nothing');
+      expect(f.broker.connections, 0);
+
+      f.sdk.unsubscribeUserOnlinePresence('bob@x.com');
+      expect(f.gateway.last.pushed('phx_leave', topic: 'presence:bob@x.com'),
+          hasLength(1));
+      await Future<void>.delayed(Duration.zero);
+      expect(f.realtimeErrors, isEmpty);
+    });
+
+    test(
+        'presence watch survives a reconnect and one called before the '
+        'socket is up', () async {
+      final f = await fixture(transport: 'phoenix');
+      await f.login();
+      f.sdk.subscribeUserOnlinePresence('bob@x.com');
+      await waitFor(() =>
+          f.gateway.connections.isNotEmpty &&
+          f.gateway.last.joinedTopics.contains('presence:bob@x.com'));
+      f.gateway.last.serverClose();
+      await waitFor(() => f.gateway.connections.length == 2);
+      await waitFor(
+          () => f.gateway.last.joinedTopics.contains('presence:bob@x.com'));
+    });
+
+    test('presence_disabled: no error, no MQTT', () async {
+      final f = await fixture(transport: 'phoenix');
+      f.gateway.rejectJoin.add('presence:bob@x.com');
+      f.gateway.joinResponse['presence:bob@x.com'] = {
+        'reason': 'presence_disabled'
+      };
       await f.login();
       await waitFor(() => f.phoenixConnected);
+      f.sdk.subscribeUserOnlinePresence('bob@x.com');
+      await waitFor(
+          () => f.gateway.last.joinedTopics.contains('presence:bob@x.com'));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(f.realtimeErrors, isEmpty);
+      expect(f.broker.connections, 0);
+    });
+
+    test(
+        'custom events: publish {data}, receive the data map, failures are '
+        'only logged', () async {
+      final f = await fixture(transport: 'phoenix');
+      await f.login();
+      await waitFor(() => f.phoenixConnected);
+      final got = <Map<String, Object?>>[];
+      f.subscriptions
+          .add(f.sdk.subscribeCustomEvent(roomId: 1).listen(got.add));
+      // no subscribeChatRoom: the subscription alone joins the room
+      await waitFor(() => f.gateway.last.joinedTopics.contains('room:1'));
+
+      await f.sdk.publishCustomEvent(roomId: 1, payload: {'a': 1});
+      await waitFor(() =>
+          f.gateway.last.pushed('custom_event', topic: 'room:1').isNotEmpty);
+      expect(f.gateway.last.pushed('custom_event', topic: 'room:1').single[4], {
+        'data': {'a': 1}
+      });
+      f.gateway.last.push('room:1', 'custom_event', {
+        'room_id': 1,
+        'payload': '{"sender":"me-id","data":{"a":1}}',
+        'ts': 5,
+      });
+      f.gateway.last.push('room:2', 'custom_event', {'room_id': 2});
+      await waitFor(() => got.isNotEmpty);
+      expect(got.single, {'a': 1});
+
+      // rejected by the gateway: the caller still completes normally
+      f.gateway.customEventError = 'too_large';
+      await f.sdk.publishCustomEvent(roomId: 1, payload: {'a': 2});
+      await waitFor(() =>
+          f.gateway.last.pushed('custom_event', topic: 'room:1').length == 2);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(f.realtimeErrors, isEmpty);
+      expect(f.broker.connections, 0);
+
+      // closing the chat room keeps the custom event subscription
+      f.sdk.subscribeChatRoom(_room());
+      f.sdk.unsubscribeChatRoom(_room());
+      expect(f.gateway.last.pushed('phx_leave', topic: 'room:1'), isEmpty);
+      f.sdk.unsubscribeCustomEvent(roomId: 1);
+      expect(f.gateway.last.pushed('phx_leave', topic: 'room:1'), hasLength(1));
+    });
+
+    test(
+        'unsupported: one notice on the error stream per SDK, no ids, '
+        'publish never throws', () async {
+      final f = await fixture(transport: 'phoenix');
+      f.gateway.customEventError = 'unsupported';
+      await f.login();
+      await waitFor(() => f.phoenixConnected);
+      f.sdk.subscribeChatRoom(_room());
+      await waitFor(() => f.gateway.last.joinedTopics.contains('room:1'));
+      for (var i = 0; i < 3; i++) {
+        await f.sdk.publishCustomEvent(roomId: 1, payload: {'n': i});
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      await waitFor(() => f.realtimeErrors.isNotEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final notices = f.realtimeErrors
+          .where((e) => e.message.contains('Custom events'))
+          .toList();
+      expect(notices, hasLength(1));
+      expect(notices.single.message, isNot(contains('me-id')));
+      expect(notices.single.message, isNot(contains('room:')));
+      // reconnect: still only one per SDK instance
+      f.gateway.last.serverClose();
+      await waitFor(() => f.gateway.connections.length == 2);
+      await waitFor(() => f.gateway.last.joinedTopics.contains('room:1'));
+      await f.sdk.publishCustomEvent(roomId: 1, payload: {'n': 9});
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(f.realtimeErrors.where((e) => e.message.contains('Custom events')),
+          hasLength(1));
+    });
+
+    test('publish without a room: joins for the publish, then lets go',
+        () async {
+      final f = await fixture(transport: 'phoenix');
+      await f.login();
+      await waitFor(() => f.phoenixConnected);
+      await f.sdk.publishCustomEvent(roomId: 3, payload: {'k': 'v'});
+      await waitFor(() =>
+          f.gateway.last.pushed('custom_event', topic: 'room:3').isNotEmpty);
+      await waitFor(
+          () => f.gateway.last.pushed('phx_leave', topic: 'room:3').isNotEmpty);
+    });
+
+    test(
+        'publish queue: max 10 per room (oldest dropped), one push per '
+        '200 ms; an open chat room is kept', () async {
+      final f = await fixture(transport: 'phoenix');
+      await f.login();
+      await waitFor(() => f.phoenixConnected);
+      f.sdk.subscribeChatRoom(_room());
+      for (var i = 1; i <= 12; i++) {
+        // not awaiting the join between publishes: they all queue
+        await f.sdk.publishCustomEvent(roomId: 1, payload: {'n': i});
+      }
+      await waitFor(() =>
+          f.gateway.last.pushed('custom_event', topic: 'room:1').length >= 10);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      final sent = f.gateway.last
+          .pushed('custom_event', topic: 'room:1')
+          .map((e) => (e[4] as Map)['data'])
+          .toList();
+      expect(sent, hasLength(10));
+      expect(sent.last, {'n': 12});
+      expect(sent.first, {'n': 3});
+      expect(f.gateway.last.pushed('phx_leave', topic: 'room:1'), isEmpty);
+    });
+
+    test('mqtt mode never touches the gateway for presence/custom events',
+        () async {
+      final f = await fixture();
+      await f.login();
+      await waitFor(() => f.mqttConnected);
+      f.sdk.subscribeUserOnlinePresence('bob@x.com');
+      f.sdk.unsubscribeUserOnlinePresence('bob@x.com');
       await f.sdk.publishOnlinePresence(isOnline: true);
-      await f.sdk.publishOnlinePresence(isOnline: true);
-      await Future<void>.delayed(Duration.zero);
-      expect(only('presence'), hasLength(2));
-      expect(only('custom events'), hasLength(1));
+      await f.sdk.publishCustomEvent(roomId: 1, payload: {'a': 1});
+      expect(f.gateway.connects, isEmpty);
     });
 
     test('phoenix without url and enable_realtime=false: sync only (weapr)',
@@ -449,6 +608,130 @@ void main() {
       await waitFor(() => typing.isNotEmpty);
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(typing, hasLength(1));
+    });
+  });
+
+  group('both mode: presence and custom events', () {
+    test(
+        'custom event: published on the gateway too (not queued while the '
+        'room is not joined), received from it', () async {
+      final f = await fixture(transport: 'both');
+      await f.login();
+      await waitFor(() => f.phoenixConnected && f.mqttConnected);
+      // not joined: queue=false -> no gateway push, no join
+      await f.sdk.publishCustomEvent(roomId: 5, payload: {'a': 0});
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(f.gateway.last.joinedTopics, isNot(contains('room:5')));
+      expect(f.gateway.last.pushed('custom_event'), isEmpty);
+
+      final got = <Map<String, Object?>>[];
+      f.subscriptions
+          .add(f.sdk.subscribeCustomEvent(roomId: 1).listen(got.add));
+      await waitFor(() => f.gateway.last.joinedTopics.contains('room:1'));
+
+      await f.sdk.publishCustomEvent(roomId: 1, payload: {'a': 1});
+      await waitFor(() =>
+          f.gateway.last.pushed('custom_event', topic: 'room:1').isNotEmpty);
+
+      f.gateway.last.push('room:1', 'custom_event',
+          {'room_id': 1, 'payload': '{"sender":"amy","data":{"v":2}}'});
+      await waitFor(() => got.isNotEmpty);
+      expect(got.single, {'v': 2});
+    });
+
+    test('gateway rejecting the custom event does not fail the MQTT path',
+        () async {
+      final f = await fixture(transport: 'both');
+      await f.login();
+      await waitFor(() => f.phoenixConnected && f.mqttConnected);
+      f.sdk.subscribeChatRoom(_room());
+      await waitFor(() => f.gateway.last.joinedTopics.contains('room:1'));
+      f.gateway.customEventError = 'unsupported';
+      await f.sdk.publishCustomEvent(roomId: 1, payload: {'a': 1});
+      await waitFor(() =>
+          f.gateway.last.pushed('custom_event', topic: 'room:1').isNotEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(f.realtimeErrors, isEmpty, reason: 'no notice in both mode');
+    });
+
+    test(
+        'subscriptions follow the transport: same stream across '
+        'phoenix -> both -> mqtt -> both', () async {
+      final f = await fixture(transport: 'phoenix');
+      await f.login();
+      await waitFor(() => f.phoenixConnected);
+      final got = <Map<String, Object?>>[];
+      var done = false;
+      f.subscriptions.add(f.sdk
+          .subscribeCustomEvent(roomId: 1)
+          .listen(got.add, onDone: () => done = true));
+      f.sdk.subscribeUserOnlinePresence('bob');
+      await waitFor(() => f.gateway.last.joinedTopics.contains('room:1'));
+      await waitFor(() => f.gateway.last.joinedTopics.contains('presence:bob'));
+
+      // phoenix -> both: MQTT joins, presence is subscribed there too
+      f.nextConfig = configJson(transport: 'both', url: 'ws://gw.test:4101');
+      f.gateway.last.push('user:me', 'transport_changed',
+          {'payload': '{"transport":"both","previous":"phoenix"}'});
+      await waitFor(() => f.sdk.realtimeMode == RealtimeMode.both);
+      await waitFor(() => f.mqttConnected);
+      await waitFor(
+          () => f.broker.peers.any((p) => p.topics.contains('u/bob/s')));
+      f.gateway.last.push('room:1', 'custom_event',
+          {'room_id': 1, 'payload': '{"sender":"a","data":{"v":1}}'});
+      await waitFor(() => got.length == 1);
+
+      // both -> mqtt: gateway left, stream still open
+      f.nextConfig = configJson();
+      final first = f.gateway.last;
+      first.push('user:me', 'transport_changed',
+          {'payload': '{"transport":"mqtt","previous":"both"}'});
+      await waitFor(() => f.sdk.realtimeMode == RealtimeMode.mqtt);
+      await waitFor(() => first.closed);
+      expect(done, isFalse);
+
+      // mqtt -> both again needs a transport_changed from a live gateway;
+      // reload the config as app resume does
+      f.nextConfig = configJson(transport: 'both', url: 'ws://gw.test:4101');
+      await f.sdk.coordinator.reloadConfig();
+      await waitFor(() => f.gateway.connections.length == 2);
+      await waitFor(() => f.gateway.last.joinedTopics.contains('room:1'));
+      await waitFor(() => f.gateway.last.joinedTopics.contains('presence:bob'));
+      f.gateway.last.push('room:1', 'custom_event',
+          {'room_id': 1, 'payload': '{"sender":"a","data":{"v":2}}'});
+      await waitFor(() => got.length == 2);
+      expect(got.last, {'v': 2});
+      expect(done, isFalse);
+    });
+
+    test(
+        'presence: both sources watched, same state delivered once, '
+        'publish only on MQTT', () async {
+      final f = await fixture(transport: 'both');
+      await f.login();
+      await waitFor(() => f.phoenixConnected && f.mqttConnected);
+      final seen = <QUserPresence>[];
+      f.subscriptions.add(f.sdk.onUserOnlinePresence().listen(seen.add));
+      f.sdk.subscribeUserOnlinePresence('bob');
+      await waitFor(() => f.gateway.last.joinedTopics.contains('presence:bob'));
+      await waitFor(
+          () => f.broker.peers.any((p) => p.topics.contains('u/bob/s')));
+
+      await f.broker.publishRaw('u/bob/s', '1:1000');
+      f.gateway.last.push('presence:bob', 'presence',
+          {'user': 'bob', 'online': true, 'ts': 1007});
+      await waitFor(() => seen.isNotEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(seen, hasLength(1));
+
+      f.gateway.last.push('presence:bob', 'presence',
+          {'user': 'bob', 'online': false, 'ts': 2000});
+      await waitFor(() => seen.length == 2);
+      expect(seen.last.isOnline, isFalse);
+
+      final before = f.gateway.last.sent.length;
+      await f.sdk.publishOnlinePresence(isOnline: true);
+      expect(f.gateway.last.sent.length, before);
     });
   });
 

@@ -82,12 +82,48 @@ Duration phoenixBackoffDelay(
   if (afterLive && attempt == 0) {
     return Duration(milliseconds: 200 + (random() * 4800).round());
   }
-  final step = phoenixBackoffSteps[min(attempt, phoenixBackoffSteps.length - 1)];
+  final step =
+      phoenixBackoffSteps[min(attempt, phoenixBackoffSteps.length - 1)];
   final factor = 0.5 + random() * 0.5;
   return Duration(milliseconds: (step * 1000 * factor).round());
 }
 
+/// Push klien (mis. `custom_event`) ditolak atau gagal. [reason] = alasan
+/// gateway (`too_large`, `rate_limited`, `bad_payload`, `unavailable`,
+/// `unsupported`) atau lokal (`not_connected`, `not_joined`, `timeout`).
+class PhoenixPushException implements Exception {
+  PhoenixPushException(this.reason);
+
+  final String reason;
+
+  @override
+  String toString() => 'PhoenixPushException($reason)';
+}
+
+/// `custom_event` dari gateway. [payload] = isi MQTT `r/<room>/<room>/e`:
+/// `{"sender", "data"}`.
+class PhoenixCustomEvent {
+  const PhoenixCustomEvent(this.roomId, this.payload);
+
+  final int roomId;
+  final Map<String, Object?> payload;
+}
+
 enum _RoomState { idle, joining, joined }
+
+/// Watcher `presence:<user>`. Tanpa token; ditolak `presence_disabled`
+/// berarti flag gateway belum nyala (dicoba lagi pada koneksi berikutnya).
+class _Watch {
+  _Watch(this.user);
+
+  final String user;
+  _RoomState state = _RoomState.idle;
+  bool disabled = false;
+  int attempt = 0;
+  Timer? timer;
+  Timer? stable;
+  _Channel? channel;
+}
 
 class _Room {
   _Room(this.id);
@@ -162,6 +198,15 @@ class PhoenixRealtimeClient {
   final _roomLeft = StreamController<int>.broadcast(sync: true);
   final _connection = StreamController<bool>.broadcast(sync: true);
   final _authFailed = StreamController<void>.broadcast(sync: true);
+  final _customEvents =
+      StreamController<PhoenixCustomEvent>.broadcast(sync: true);
+  final _roomJoined = StreamController<int>.broadcast(sync: true);
+
+  /// Channel room baru saja tergabung (juga setelah rejoin).
+  Stream<int> get onRoomJoined => _roomJoined.stream;
+
+  /// `custom_event` room (pengirim ikut menerimanya).
+  Stream<PhoenixCustomEvent> get customEvents => _customEvents.stream;
 
   /// Event gateway dalam bentuk topic gaya MQTT.
   Stream<QMqttMessage> get updates => _updates.stream;
@@ -206,6 +251,11 @@ class PhoenixRealtimeClient {
   final _replies = <String, void Function(String status, Object? response)>{};
   final _desiredRooms = <int>{};
   final _rooms = <int, _Room>{};
+  final _desiredWatches = <String>{};
+  bool _presenceDisabled = false;
+  final _watches = <String, _Watch>{};
+  final _pending = <Completer<void>>{};
+  final _joinWaiters = <int, List<Completer<void>>>{};
 
   bool get running => _running;
   bool get connected => _socketOpen && _userJoined;
@@ -214,6 +264,7 @@ class PhoenixRealtimeClient {
   /// dan "menyambung ulang".
   bool get hasConnected => _everConnected;
   Set<int> get desiredRooms => {..._desiredRooms};
+  Set<String> get desiredWatches => {..._desiredWatches};
   bool isRoomJoined(int roomId) => _rooms[roomId]?.state == _RoomState.joined;
 
   void _log(String message) => log?.call('QRealtime(phoenix) -> $message');
@@ -248,6 +299,7 @@ class PhoenixRealtimeClient {
     _timers.clear();
     _retryTimer = null;
     _teardown();
+    _failPending('not_connected');
     _attempt = 0;
     _afterLive = false;
     _everConnected = false;
@@ -318,6 +370,13 @@ class PhoenixRealtimeClient {
       room.channel = null;
     }
     _rooms.clear();
+    for (final watch in _watches.values) {
+      _cancel(watch.stable);
+      _cancel(watch.timer);
+    }
+    _watches.clear();
+    _presenceDisabled = false;
+    _failPending('not_connected');
     sub?.cancel().ignore();
     if (conn != null) {
       try {
@@ -375,6 +434,9 @@ class PhoenixRealtimeClient {
     _joinUserChannel(conn, gen);
     for (final roomId in _desiredRooms.toList()) {
       _ensureRoom(roomId);
+    }
+    for (final user in _desiredWatches.toList()) {
+      _ensureWatch(user);
     }
   }
 
@@ -508,6 +570,12 @@ class PhoenixRealtimeClient {
     final user = _userChannel;
     if (user != null && user.topic == topic) {
       return user.joinRef == joinRef || joinRef == null ? user : null;
+    }
+    if (topic.startsWith('presence:')) {
+      final channel = _watches[topic.substring(9)]?.channel;
+      if (channel != null && (channel.joinRef == joinRef || joinRef == null)) {
+        return channel;
+      }
     }
     if (topic.startsWith('room:')) {
       final id = int.tryParse(topic.substring(5));
@@ -718,11 +786,19 @@ class PhoenixRealtimeClient {
       _roomRetry(room, gen, atLeast: atLeast);
     }
 
-    channel = _join(conn, 'room:${room.id}', {'token': token}, (status, response) {
+    channel =
+        _join(conn, 'room:${room.id}', {'token': token}, (status, response) {
       if (!identical(room.channel, channel) || gen != _generation) return;
       if (status != 'ok') return failed(response);
       channel.joined = true;
       room.state = _RoomState.joined;
+      final waiters = _joinWaiters.remove(room.id);
+      if (waiters != null) {
+        for (final w in waiters) {
+          if (!w.isCompleted) w.complete();
+        }
+      }
+      _roomJoined.add(room.id);
       // Hitungan backoff room baru di-reset setelah 30 dtk tetap tergabung.
       _cancel(room.stable);
       room.stable = _later(const Duration(seconds: 30), () => room.attempt = 0);
@@ -755,6 +831,14 @@ class PhoenixRealtimeClient {
     receipt('delivered', 'd');
     receipt('read', 'r');
     receipt('typing', 't');
+    channel.handlers['custom_event'] = (msg) {
+      final rid = msg['room_id'];
+      final id = rid is num ? rid.toInt() : room.id;
+      final payload = _decodeObject(msg['payload']);
+      if (payload == null) return;
+      _customEvents
+          .add(PhoenixCustomEvent(id, payload.cast<String, Object?>()));
+    };
     channel.handlers['room_left'] = (_) {
       // Server mengeluarkan kita dari room: jangan rejoin. Socket utama tetap.
       _desiredRooms.remove(room.id);
@@ -767,7 +851,8 @@ class PhoenixRealtimeClient {
     if (gen != _generation || !identical(_rooms[room.id], room)) return;
     room.state = _RoomState.idle;
     if (!_desiredRooms.contains(room.id)) return;
-    var delay = exactly ?? phoenixBackoffDelay(room.attempt, _random.nextDouble);
+    var delay =
+        exactly ?? phoenixBackoffDelay(room.attempt, _random.nextDouble);
     if (atLeast != null && atLeast > delay) delay = atLeast;
     room.attempt++;
     _log('room ${room.id} retry in ${delay.inMilliseconds} ms');
@@ -793,6 +878,188 @@ class PhoenixRealtimeClient {
     return true;
   }
 
+  void _failPending(String reason) {
+    final pending = _pending.toList();
+    _pending.clear();
+    for (final c in pending) {
+      if (!c.isCompleted) c.completeError(PhoenixPushException(reason));
+    }
+    final waiters = _joinWaiters.values.expand((l) => l).toList();
+    _joinWaiters.clear();
+    for (final c in waiters) {
+      if (!c.isCompleted) c.completeError(PhoenixPushException(reason));
+    }
+  }
+
+  /// Kirim `custom_event` `{data}` ke `room:<id>` dan tunggu jawaban
+  /// gateway. Room harus sudah diminta ([joinRoom]); bila belum tergabung,
+  /// ditunggu sampai [joinTimeout]. Gagal = [PhoenixPushException].
+  Future<void> publishCustomEvent(int roomId, Object? data) async {
+    if (!_running) throw PhoenixPushException('not_connected');
+    if (!_desiredRooms.contains(roomId)) {
+      throw PhoenixPushException('not_joined');
+    }
+    if (!isRoomJoined(roomId)) {
+      final waiter = Completer<void>();
+      (_joinWaiters[roomId] ??= []).add(waiter);
+      final timer = _later(joinTimeout, () {
+        if (!waiter.isCompleted) {
+          waiter.completeError(PhoenixPushException('not_joined'));
+        }
+      });
+      try {
+        await waiter.future;
+      } finally {
+        _cancel(timer);
+        _joinWaiters[roomId]?.remove(waiter);
+      }
+    }
+    final channel = _rooms[roomId]?.channel;
+    final conn = _conn;
+    if (channel == null || conn == null || !channel.joined) {
+      throw PhoenixPushException('not_joined');
+    }
+    final done = Completer<void>();
+    _pending.add(done);
+    final ref = _nextRef();
+    final timer = _later(joinTimeout, () {
+      _replies.remove(ref);
+      if (!done.isCompleted) {
+        done.completeError(PhoenixPushException('timeout'));
+      }
+    });
+    _replies[ref] = (status, response) {
+      if (done.isCompleted) return;
+      if (status == 'ok') {
+        done.complete();
+      } else {
+        final reason = response is Map ? response['reason'] : null;
+        done.completeError(
+            PhoenixPushException(reason is String ? reason : 'error'));
+      }
+    };
+    _send(conn, channel.joinRef, ref, channel.topic, 'custom_event',
+        {'data': data});
+    try {
+      await done.future;
+    } finally {
+      _cancel(timer);
+      _pending.remove(done);
+      _replies.remove(ref);
+    }
+  }
+
+  // ---- presence -----------------------------------------------------------
+
+  /// Tonton online/offline [user] (`presence:<user>`). Hasilnya masuk ke
+  /// [updates] sebagai `u/<user>/s` dengan payload `1:<ms>` / `0:<ms>`,
+  /// persis format MQTT. Klien tidak mem-publish presence apa pun.
+  void watchPresence(String user) {
+    if (user.isEmpty) return;
+    _desiredWatches.add(user);
+    _ensureWatch(user);
+  }
+
+  void unwatchPresence(String user) {
+    _desiredWatches.remove(user);
+    _dropWatch(user);
+  }
+
+  void _dropWatch(String user) {
+    final watch = _watches.remove(user);
+    if (watch == null) return;
+    _cancel(watch.timer);
+    _cancel(watch.stable);
+    final channel = watch.channel;
+    watch.state = _RoomState.idle;
+    watch.channel = null;
+    if (channel != null) {
+      channel.closed = true;
+      final conn = _conn;
+      if (conn != null && channel.joined) {
+        _send(conn, channel.joinRef, _nextRef(), channel.topic, 'phx_leave',
+            const <String, Object>{});
+      }
+    }
+    _pumpWatches();
+  }
+
+  /// Presence di-join SATU PER SATU (SPEC §4.4): satu channel `joining`,
+  /// sisanya menunggu di antrean (urutan [watchPresence]).
+  void _ensureWatch(String user) {
+    if (!_desiredWatches.contains(user)) return;
+    _pumpWatches();
+  }
+
+  void _pumpWatches() {
+    final conn = _conn;
+    if (!_running || !_socketOpen || conn == null || _presenceDisabled) return;
+    if (_watches.values.any((w) => w.state == _RoomState.joining)) return;
+    for (final user in _desiredWatches) {
+      final watch = _watches[user];
+      if (watch != null &&
+          (watch.state != _RoomState.idle || watch.timer != null)) {
+        continue;
+      }
+      _joinWatch(conn, watch ?? (_watches[user] = _Watch(user)));
+      return;
+    }
+  }
+
+  void _joinWatch(PhoenixConnection conn, _Watch watch) {
+    final user = watch.user;
+    watch.state = _RoomState.joining;
+    final gen = _generation;
+
+    late _Channel channel;
+    void failed([Object? response]) {
+      if (!identical(watch.channel, channel)) return;
+      channel.closed = true;
+      watch.channel = null;
+      watch.state = _RoomState.idle;
+      final reason = response is Map ? response['reason'] : null;
+      if (reason == 'presence_disabled') {
+        // Flag gateway belum nyala: tidak ada join presence lagi sampai
+        // socket berikutnya (join yang sedang jalan dianggap selesai).
+        _presenceDisabled = true;
+        _log('presence is disabled on the gateway');
+        return;
+      }
+      if (_desiredWatches.contains(user)) {
+        final delay = phoenixBackoffDelay(watch.attempt, _random.nextDouble);
+        watch.attempt++;
+        _log('presence watch retry in ${delay.inMilliseconds} ms');
+        watch.timer = _later(delay, () {
+          watch.timer = null;
+          _pumpWatches();
+        });
+      }
+      // Yang berikutnya di antrean tidak menunggu backoff watch ini.
+      _pumpWatches();
+    }
+
+    channel = _join(conn, 'presence:$user', const {}, (status, response) {
+      if (!identical(watch.channel, channel) || gen != _generation) return;
+      if (status != 'ok') return failed(response);
+      channel.joined = true;
+      watch.state = _RoomState.joined;
+      _cancel(watch.stable);
+      watch.stable =
+          _later(const Duration(seconds: 30), () => watch.attempt = 0);
+      _pumpWatches();
+    });
+    watch.channel = channel;
+    channel.onClosed = () {
+      if (watch.state == _RoomState.joined) failed();
+    };
+    channel.handlers['presence'] = (msg) {
+      final online = msg['online'] == true;
+      final ts = msg['ts'];
+      final ms = ts is num ? ts.toInt() : DateTime.now().millisecondsSinceEpoch;
+      _updates.add(QMqttMessage('u/$user/s', '${online ? 1 : 0}:$ms'));
+    };
+  }
+
   /// Lepas semua stream. Dipakai test; SDK sendiri tidak punya `dispose()`.
   Future<void> dispose() async {
     stop();
@@ -804,6 +1071,8 @@ class PhoenixRealtimeClient {
       _roomLeft.close(),
       _connection.close(),
       _authFailed.close(),
+      _customEvents.close(),
+      _roomJoined.close(),
     ]);
   }
 }

@@ -24,6 +24,12 @@ class FakePhoenixTransport implements PhoenixTransport {
   /// Isi `response` untuk join yang ditolak, mis. `{'reason': 'room_cap'}`.
   final joinResponse = <String, Map<String, Object>>{};
 
+  /// Alasan `custom_event` ditolak (mis. `too_large`); null = dijawab `ok`.
+  String? customEventError;
+
+  /// `true` = `custom_event` tidak dijawab (timeout).
+  bool ignoreCustomEvent = false;
+
   /// `false` = heartbeat tidak dijawab (server diam).
   bool answerHeartbeat = true;
 
@@ -68,6 +74,11 @@ class FakePhoenixConnection implements PhoenixConnection {
       final ok = !_transport.rejectJoin.contains(topic);
       _reply(joinRef, ref!, topic, ok ? 'ok' : 'error',
           _transport.joinResponse[topic] ?? const {});
+    } else if (event == 'custom_event') {
+      if (_transport.ignoreCustomEvent) return;
+      final error = _transport.customEventError;
+      _reply(joinRef, ref!, topic, error == null ? 'ok' : 'error',
+          error == null ? const {} : {'reason': error});
     } else if (event == 'heartbeat' && _transport.answerHeartbeat) {
       _reply(null, ref!, 'phoenix', 'ok');
     }

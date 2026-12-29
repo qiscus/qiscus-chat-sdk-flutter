@@ -35,18 +35,267 @@ class H {
 }
 
 void main() {
-  group('phoenix wire spec rev 2', () {
-    test('typing echo of the logged in user is dropped (case-insensitive)',
+  group('presence and custom events', () {
+    test('presence joins one at a time: the next waits for the current one',
         () {
+      fakeAsync((async) {
+        final h = H();
+        h.transport.ignoreJoin.add('presence:a');
+        for (final u in ['a', 'b', 'c']) {
+          h.client.watchPresence(u);
+        }
+        h.client.start();
+        async.flushMicrotasks();
+        List<String> presenceJoins() => h.transport.last.joinedTopics
+            .where((t) => t.startsWith('presence:'))
+            .toList();
+        expect(presenceJoins(), ['presence:a']);
+        // a never answers: after the join timeout b and c follow
+        async.elapse(const Duration(seconds: 11));
+        expect(presenceJoins().take(3),
+            ['presence:a', 'presence:b', 'presence:c']);
+        h.client.dispose();
+      });
+    });
+
+    test('unwatching the pending watch lets the next one join', () {
+      fakeAsync((async) {
+        final h = H();
+        h.transport.ignoreJoin.add('presence:a');
+        h.client.watchPresence('a');
+        h.client.watchPresence('b');
+        h.client.start();
+        async.flushMicrotasks();
+        expect(h.transport.last.joinedTopics, isNot(contains('presence:b')));
+        h.client.unwatchPresence('a');
+        async.flushMicrotasks();
+        expect(h.transport.last.joinedTopics, contains('presence:b'));
+        h.client.dispose();
+      });
+    });
+
+    test(
+        'presence_disabled on the current join stops the queue until the '
+        'next socket', () {
+      fakeAsync((async) {
+        final h = H();
+        h.transport.rejectJoin.add('presence:a');
+        h.transport.joinResponse['presence:a'] = {
+          'reason': 'presence_disabled'
+        };
+        for (final u in ['a', 'b', 'c']) {
+          h.client.watchPresence(u);
+        }
+        h.client.start();
+        async.flushMicrotasks();
+        async.elapse(const Duration(minutes: 1));
+        expect(
+            h.transport.last.joinedTopics
+                .where((t) => t.startsWith('presence:')),
+            ['presence:a']);
+        h.transport.rejectJoin.clear();
+        h.transport.last.serverClose();
+        async.elapse(const Duration(seconds: 10));
+        expect(
+            h.transport.last.joinedTopics
+                .where((t) => t.startsWith('presence:')),
+            ['presence:a', 'presence:b', 'presence:c']);
+        h.client.dispose();
+      });
+    });
+
+    test('presence:<user> joins without token and maps to u/<user>/s', () {
+      fakeAsync((async) {
+        final h = H();
+        h.client.watchPresence('bob@x.com');
+        h.client.start();
+        async.flushMicrotasks();
+        final join =
+            h.transport.last.pushed('phx_join', topic: 'presence:bob@x.com');
+        expect(join, hasLength(1));
+        expect(join.single[4], isEmpty);
+        h.transport.last.push('presence:bob@x.com', 'presence',
+            {'user': 'bob@x.com', 'online': true, 'ts': 1700000000123});
+        h.transport.last.push('presence:bob@x.com', 'presence',
+            {'user': 'bob@x.com', 'online': false, 'ts': 1700000009999});
+        expect(h.updates.map((u) => '${u.topic} ${u.payload}'), [
+          'u/bob@x.com/s 1:1700000000123',
+          'u/bob@x.com/s 0:1700000009999',
+        ]);
+        h.client.unwatchPresence('bob@x.com');
+        expect(
+            h.transport.last.pushed('phx_leave', topic: 'presence:bob@x.com'),
+            hasLength(1));
+        h.client.dispose();
+      });
+    });
+
+    test(
+        'presence_disabled is not retried on this socket, but is after a '
+        'reconnect', () {
+      fakeAsync((async) {
+        final h = H();
+        h.transport.rejectJoin.add('presence:bob@x.com');
+        h.transport.joinResponse['presence:bob@x.com'] = {
+          'reason': 'presence_disabled'
+        };
+        h.client.watchPresence('bob@x.com');
+        h.client.start();
+        async.flushMicrotasks();
+        async.elapse(const Duration(minutes: 2));
+        expect(h.transport.last.pushed('phx_join', topic: 'presence:bob@x.com'),
+            hasLength(1));
+        h.transport.rejectJoin.clear();
+        h.transport.last.serverClose();
+        async.elapse(const Duration(seconds: 10));
+        expect(h.transport.connections, hasLength(2));
+        expect(h.transport.last.pushed('phx_join', topic: 'presence:bob@x.com'),
+            hasLength(1));
+        h.client.dispose();
+      });
+    });
+
+    test(
+        'other presence join failure retries with backoff; rejoin after '
+        'reconnect; nothing is ever published by the client', () {
+      fakeAsync((async) {
+        final h = H();
+        h.transport.rejectJoin.add('presence:bob@x.com');
+        h.client.watchPresence('bob@x.com');
+        h.client.start();
+        async.flushMicrotasks();
+        h.transport.rejectJoin.clear();
+        async.elapse(const Duration(seconds: 2));
+        expect(h.transport.last.pushed('phx_join', topic: 'presence:bob@x.com'),
+            hasLength(2));
+        h.transport.last.serverClose();
+        async.elapse(const Duration(seconds: 10));
+        expect(h.transport.connections, hasLength(2));
+        expect(h.transport.last.joinedTopics, contains('presence:bob@x.com'));
+        final events = h.transport.connections
+            .expand((c) => c.sent)
+            .map((f) => f[3])
+            .toSet();
+        expect(events, isNot(contains('presence')));
+        h.client.dispose();
+      });
+    });
+
+    test('custom_event: push {data}, ok reply, and receive with sender', () {
+      fakeAsync((async) {
+        final h = H();
+        final got = <PhoenixCustomEvent>[];
+        h.client.customEvents.listen(got.add);
+        h.client.joinRoom(7);
+        h.client.start();
+        async.flushMicrotasks();
+        var done = false;
+        h.client.publishCustomEvent(7, {'a': 1}).then((_) => done = true);
+        async.flushMicrotasks();
+        final sent = h.transport.last.pushed('custom_event', topic: 'room:7');
+        expect(sent.single[4], {
+          'data': {'a': 1}
+        });
+        expect(done, isTrue);
+
+        h.transport.last.push('room:7', 'custom_event', {
+          'room_id': 7,
+          'payload': '{"sender":"me@x.com","data":{"a":1}}',
+          'ts': 1,
+        });
+        h.transport.last.push('room:7', 'custom_event', {
+          'room_id': 7,
+          'payload': {'sender': 'bob', 'data': 'x'},
+          'ts': 2,
+        });
+        h.transport.last.push('room:7', 'custom_event', {'room_id': 7});
+        expect(got.map((e) => e.roomId), [7, 7]);
+        expect(got.first.payload, {
+          'sender': 'me@x.com',
+          'data': {'a': 1}
+        });
+        expect(got.last.payload['sender'], 'bob');
+        h.client.dispose();
+      });
+    });
+
+    test('custom_event errors carry the gateway reason', () {
+      fakeAsync((async) {
+        final h = H();
+        h.client.joinRoom(7);
+        h.client.start();
+        async.flushMicrotasks();
+        for (final reason in [
+          'too_large',
+          'rate_limited',
+          'bad_payload',
+          'unavailable',
+          'unsupported'
+        ]) {
+          h.transport.customEventError = reason;
+          Object? error;
+          h.client.publishCustomEvent(7, 1).catchError((Object e) => error = e);
+          async.flushMicrotasks();
+          expect((error as PhoenixPushException).reason, reason);
+        }
+        h.client.dispose();
+      });
+    });
+
+    test(
+        'custom_event waits for the room join, times out, and fails on '
+        'stop', () {
+      fakeAsync((async) {
+        final h = H();
+        h.transport.ignoreJoin.add('room:7');
+        h.client.joinRoom(7);
+        h.client.start();
+        async.flushMicrotasks();
+        Object? waiting;
+        h.client.publishCustomEvent(7, 1).catchError((Object e) => waiting = e);
+        async.elapse(const Duration(seconds: 11));
+        expect((waiting as PhoenixPushException).reason, 'not_joined');
+
+        // Not requested room, never joined.
+        Object? unknown;
+        h.client
+            .publishCustomEvent(99, 1)
+            .catchError((Object e) => unknown = e);
+        async.flushMicrotasks();
+        expect((unknown as PhoenixPushException).reason, 'not_joined');
+
+        // No answer from the server: timeout; stop: not_connected.
+        h.transport.ignoreJoin.clear();
+        h.transport.ignoreCustomEvent = true;
+        h.client.leaveRoom(7);
+        h.client.joinRoom(8);
+        async.elapse(const Duration(seconds: 15));
+        Object? silent;
+        h.client.publishCustomEvent(8, 1).catchError((Object e) => silent = e);
+        async.elapse(const Duration(seconds: 11));
+        expect((silent as PhoenixPushException).reason, 'timeout');
+        Object? stopped;
+        h.client.publishCustomEvent(8, 1).catchError((Object e) => stopped = e);
+        async.flushMicrotasks();
+        h.client.stop();
+        async.flushMicrotasks();
+        expect((stopped as PhoenixPushException).reason, 'not_connected');
+        h.client.dispose();
+      });
+    });
+  });
+
+  group('phoenix wire spec rev 2', () {
+    test('typing echo of the logged in user is dropped (case-insensitive)', () {
       fakeAsync((async) {
         final h = H(own: 'Me@X.com');
         h.client.joinRoom(5);
         h.client.start();
         async.flushMicrotasks();
-        h.transport.last.push(
-            'room:5', 'typing', {'user': 'me@x.com', 'payload': '1'});
-        h.transport.last.push(
-            'room:5', 'typing', {'user': 'other@x.com', 'payload': '1'});
+        h.transport.last
+            .push('room:5', 'typing', {'user': 'me@x.com', 'payload': '1'});
+        h.transport.last
+            .push('room:5', 'typing', {'user': 'other@x.com', 'payload': '1'});
         h.transport.last
             .push('room:5', 'read', {'user': 'me@x.com', 'payload': '9:9'});
         expect(h.updates.map((u) => u.topic),

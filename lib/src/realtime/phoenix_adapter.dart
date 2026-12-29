@@ -38,7 +38,13 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
     client.onResync.listen((_) => _resync.add(Duration.zero));
     client.onTransportChanged.listen((_) => _configReload.add(null));
     client.onTokenNotFound.listen((_) => _configReload.add(null));
-    client.onRoomLeft.listen(_roomLeft.add);
+    client.onRoomLeft.listen((id) {
+      _roomSources.remove(id);
+      _dropQueue(id, 'room forgotten');
+      _roomLeft.add(id);
+    });
+    client.onRoomJoined.listen(_flushCustomEvents);
+    client.customEvents.listen(_customEvents.add);
     client.onAuthFailed.listen((_) {
       logger.log('QRealtime(phoenix) -> realtime_token rejected (403); '
           'reconnect stopped until token change, open() or login');
@@ -56,6 +62,25 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
   final _resync = StreamController<Duration>.broadcast(sync: true);
   final _configReload = StreamController<void>.broadcast(sync: true);
   final _roomLeft = StreamController<int>.broadcast(sync: true);
+
+  /// Siapa yang menginginkan tiap room: `room` (chat), `event` (langganan
+  /// custom event), `publish` (antrean custom event). Room tetap tergabung
+  /// selama masih ada satu sumber (seperti sdk-js).
+  final _roomSources = <int, Set<String>>{};
+  final _queues = <int, List<_QueuedEvent>>{};
+  final _drainTimers = <int, Timer>{};
+
+  /// Pemberitahuan `unsupported` (SPEC D10) hanya sekali per instance SDK
+  /// (adapter hidup selama SDK), dan hanya bila pemanggil di mode `phoenix`.
+  bool _unsupportedNoticed = false;
+  bool _reportUnsupported = false;
+
+  /// Batas antrean publish per room, jeda antar push, dan umur item (sdk-js).
+  static const customEventQueueMax = 10;
+  static const customEventGap = Duration(milliseconds: 200);
+  static const customEventTtl = Duration(seconds: 5);
+  final _customEvents =
+      StreamController<PhoenixCustomEvent>.broadcast(sync: true);
   final _state = StreamController<QRealtimeState>.broadcast(sync: true);
   QRealtimeState? _lastState;
 
@@ -65,6 +90,9 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
 
   /// `transport_changed` atau token 404: baca ulang `/sdk/config`.
   Stream<void> get onConfigReloadNeeded => _configReload.stream;
+
+  /// `custom_event` dari gateway (semua room yang tergabung).
+  Stream<PhoenixCustomEvent> get customEvents => _customEvents.stream;
 
   /// Server mengeluarkan user dari room; room dilupakan.
   Stream<int> get onRoomLeft => _roomLeft.stream;
@@ -103,17 +131,28 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
   @override
   Future<void> stop() async {
     client.stop();
+    for (final timer in _drainTimers.values) {
+      timer.cancel();
+    }
+    _drainTimers.clear();
+    for (final id in _queues.keys.toList()) {
+      _dropQueue(id, 'stopped');
+    }
+    _roomSources.clear();
     for (final id in client.desiredRooms) {
       client.leaveRoom(id);
+    }
+    for (final user in client.desiredWatches) {
+      client.unwatchPresence(user);
     }
     _emitState();
   }
 
   @override
-  void subscribeRoom(QChatRoom room) => client.joinRoom(room.id);
+  void subscribeRoom(QChatRoom room) => acquireRoom(room.id, 'room');
 
   @override
-  void unsubscribeRoom(int roomId) => client.leaveRoom(roomId);
+  void unsubscribeRoom(int roomId) => releaseRoom(roomId, 'room');
 
   /// Gateway menentukan keanggotaan room sendiri.
   @override
@@ -126,6 +165,117 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
   @override
   void publishTyping(int roomId, bool isTyping) {
     client.publishTyping(roomId, isTyping);
+  }
+
+  /// Minta room untuk [source]; join bila belum.
+  void acquireRoom(int roomId, String source) {
+    (_roomSources[roomId] ??= {}).add(source);
+    client.joinRoom(roomId);
+  }
+
+  /// Lepas [source]; room ditinggalkan hanya bila tidak ada sumber lain.
+  void releaseRoom(int roomId, String source) {
+    final sources = _roomSources[roomId];
+    if (sources == null) return;
+    sources.remove(source);
+    if (sources.isNotEmpty) return;
+    _roomSources.remove(roomId);
+    client.leaveRoom(roomId);
+  }
+
+  Set<String> roomSources(int roomId) => {...?_roomSources[roomId]};
+
+  void watchPresence(String userId) => client.watchPresence(userId);
+
+  void unwatchPresence(String userId) => client.unwatchPresence(userId);
+
+  /// Publish `custom_event` (`{data}`). Seperti sdk-js: tidak pernah
+  /// melempar; penolakan gateway (`too_large`, `rate_limited`,
+  /// `bad_payload`, `unavailable`, `unsupported`) hanya dicatat. Room yang
+  /// belum tergabung di-join untuk publish dan eventnya diantre (maks 10 per
+  /// room, satu push per 200 ms, umur 5 dtk, yang terlama dibuang bila
+  /// penuh). [queue] false (mode `both`, MQTT sudah membawa): tidak diantre.
+  Future<void> publishCustomEvent(int roomId, Object? data,
+      {bool queue = true, bool reportUnsupported = false}) async {
+    _reportUnsupported = reportUnsupported;
+    final joined = client.isRoomJoined(roomId);
+    if (joined && (!queue || !_queues.containsKey(roomId))) {
+      _pushCustomEvent(roomId, data);
+      return;
+    }
+    if (!queue) {
+      logger.log('QRealtime(phoenix) -> custom_event not queued '
+          '(room not joined)');
+      return;
+    }
+    acquireRoom(roomId, 'publish');
+    final q = _queues.putIfAbsent(roomId, () => []);
+    if (q.length >= customEventQueueMax) {
+      q.removeAt(0);
+      logger.log('QRealtime(phoenix) -> custom_event queue full: '
+          'dropping oldest');
+    }
+    q.add(_QueuedEvent(data, DateTime.now().add(customEventTtl)));
+    if (joined) _flushCustomEvents(roomId);
+  }
+
+  void _flushCustomEvents(int roomId) {
+    if (_drainTimers.containsKey(roomId) || !_queues.containsKey(roomId)) {
+      return;
+    }
+    void step() {
+      _drainTimers.remove(roomId);
+      final q = _queues[roomId];
+      if (q == null) return;
+      final now = DateTime.now();
+      _QueuedEvent? item;
+      while (q.isNotEmpty) {
+        final candidate = q.removeAt(0);
+        if (!candidate.expiry.isAfter(now)) {
+          logger.log('QRealtime(phoenix) -> custom_event expired in queue: '
+              'dropped');
+          continue;
+        }
+        item = candidate;
+        break;
+      }
+      if (item != null) _pushCustomEvent(roomId, item.data);
+      if (q.isNotEmpty && client.running) {
+        _drainTimers[roomId] = Timer(customEventGap, step);
+        return;
+      }
+      _queues.remove(roomId);
+      // Chat atau langganan custom event mungkin masih memakai room.
+      releaseRoom(roomId, 'publish');
+    }
+
+    step();
+  }
+
+  void _dropQueue(int roomId, String why) {
+    _drainTimers.remove(roomId)?.cancel();
+    final q = _queues.remove(roomId);
+    if (q != null && q.isNotEmpty) {
+      logger.log('QRealtime(phoenix) -> custom_event dropped '
+          '(${q.length}, $why)');
+    }
+  }
+
+  void _pushCustomEvent(int roomId, Object? data) {
+    client.publishCustomEvent(roomId, data).then<void>((_) {},
+        onError: (Object e) {
+      final reason = e is PhoenixPushException ? e.reason : '$e';
+      logger.log('QRealtime(phoenix) -> custom_event rejected: $reason');
+      if (reason == 'unsupported' &&
+          _reportUnsupported &&
+          !_unsupportedNoticed) {
+        _unsupportedNoticed = true;
+        // Tanpa id room/user (SPEC D10).
+        errors.add(QError('Custom events are not supported by the realtime '
+            'gateway (retired or CUSTOM_EVENTS_ENABLED is off); they are '
+            'not delivered in phoenix mode'));
+      }
+    });
   }
 
   @override
@@ -182,4 +332,11 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
       );
     }
   }
+}
+
+class _QueuedEvent {
+  const _QueuedEvent(this.data, this.expiry);
+
+  final Object? data;
+  final DateTime expiry;
 }

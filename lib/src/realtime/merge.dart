@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import '../impls/mqtt-impls.dart' show QMqttMessage;
 
@@ -72,6 +73,11 @@ class RealtimeMerger {
   String? _keyOf(QMqttMessage m) {
     final parts = m.topic.split('/');
     if (parts.first == 'r') return '${m.topic}|${m.payload}';
+    // Presence `u/<id>/s`, payload `<1|0>:<ts>`: sumber berbeda punya ts
+    // berbeda, jadi yang dibandingkan hanya statusnya.
+    if (parts.length == 3 && parts[0] == 'u' && parts[2] == 's') {
+      return '${m.topic}|${m.payload.split(':').first}';
+    }
     if (parts.length == 2 && const {'c', 'update', 'n'}.contains(parts[1])) {
       return '${parts[1]}|${m.payload}';
     }
@@ -140,4 +146,59 @@ Stream<QMqttMessage> mergeRealtimeUpdates(
     window: window,
     now: now,
   );
+}
+
+/// JSON dengan key object diurutkan rekursif (sama dengan `canonical` di
+/// sdk-js): urutan key dari MQTT dan dari gateway (Jason) bisa berbeda.
+String canonicalJson(Object? value) {
+  if (value is Map) {
+    final keys = value.keys.map((k) => k.toString()).toList()..sort();
+    return '{${keys.map((k) => '${jsonEncode(k)}:${canonicalJson(value[k])}').join(',')}}';
+  }
+  if (value is List) return '[${value.map(canonicalJson).join(',')}]';
+  return jsonEncode(value);
+}
+
+/// Dedupe custom event antar transport (mode `both`), mengikuti sdk-js:
+/// kunci = room + JSON kanonik dari `data` saja (pengirim tidak ikut: MQTT
+/// membawa user id aplikasi, gateway email token). Salinan dari transport
+/// LAIN dalam [ttl] dibuang; pengulangan dari transport yang sama adalah
+/// event baru. Konsekuensi yang diterima: dua pengirim berbeda dengan data
+/// identik dalam [ttl] melebur jadi satu.
+class CustomEventDeduper {
+  CustomEventDeduper({
+    this.ttl = const Duration(seconds: 5),
+    this.now = DateTime.now,
+  });
+
+  final Duration ttl;
+  final DateTime Function() now;
+  final _seen = <String, _CustomSeen>{};
+
+  /// `true` bila event ini salinan dari transport lain.
+  bool isCrossTransportCopy(int roomId, Object? data, String source) {
+    final String key;
+    try {
+      key = '$roomId:${canonicalJson(data)}';
+    } catch (_) {
+      return false;
+    }
+    final t = now();
+    if (_seen.length > 5000) {
+      _seen.removeWhere((_, v) => !v.expiry.isAfter(t));
+    }
+    final prev = _seen[key];
+    if (prev != null && prev.expiry.isAfter(t) && prev.source != source) {
+      return true;
+    }
+    _seen[key] = _CustomSeen(source, t.add(ttl));
+    return false;
+  }
+}
+
+class _CustomSeen {
+  const _CustomSeen(this.source, this.expiry);
+
+  final String source;
+  final DateTime expiry;
 }
