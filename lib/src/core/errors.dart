@@ -18,15 +18,35 @@ class QError with EquatableMixin implements Error {
     return QError(error.toString(), stackTrace);
   }
 
+  /// Seperti [QError.from] tetapi dengan awalan [context] pada pesan, tanpa
+  /// pernah menempelkan `QError(...)` ke dalam teks. Pesan asli, status HTTP
+  /// dan stack trace dari error yang ditangkap tetap dipertahankan.
+  factory QError.context(
+    String context,
+    Object error, [
+    StackTrace? stackTrace,
+  ]) {
+    final inner = error is QError || error is DioException
+        ? QError.from(error, stackTrace)
+        : null;
+    if (inner != null) {
+      return QError(
+        '$context: ${inner.message}',
+        stackTrace ?? inner.stackTrace,
+        inner.statusCode,
+      );
+    }
+    return QError('$context: $error', stackTrace);
+  }
+
   factory QError._fromDio(DioException err, StackTrace? stackTrace) {
     final res = err.response;
     final status = res?.statusCode;
     if (res == null) {
       final detail = err.message ?? err.error?.toString();
       final label = _dioTypeLabel(err.type);
-      final message = (detail == null || detail.isEmpty)
-          ? label
-          : '$label: $detail';
+      final message =
+          (detail == null || detail.isEmpty) ? label : '$label: $detail';
       return QError(message, stackTrace ?? err.stackTrace);
     }
 

@@ -21,8 +21,8 @@ class _Adapter implements HttpClientAdapter {
   _Adapter(this.handler);
   final Future<ResponseBody> Function(RequestOptions) handler;
   @override
-  Future<ResponseBody> fetch(RequestOptions o, Stream<Uint8List>? s,
-          Future<void>? c) =>
+  Future<ResponseBody> fetch(
+          RequestOptions o, Stream<Uint8List>? s, Future<void>? c) =>
       handler(o);
   @override
   void close({bool force = false}) {}
@@ -49,6 +49,7 @@ Future<QError> _failure(Dio dio) async {
 }
 
 void main() {
+  _contextTests();
   test('no response: readable message, never "null"', () async {
     final dio = _dio((o) async => throw DioException.connectionError(
           requestOptions: o,
@@ -63,9 +64,8 @@ void main() {
   });
 
   test('no response, no detail: falls back to type label', () async {
-    final dio = _dio((o) async =>
-        throw DioException.connectionTimeout(
-            timeout: const Duration(seconds: 1), requestOptions: o));
+    final dio = _dio((o) async => throw DioException.connectionTimeout(
+        timeout: const Duration(seconds: 1), requestOptions: o));
     final e = await _failure(dio);
     expect(e.message, isNot('null'));
     expect(e.message, startsWith('connection timeout'));
@@ -130,5 +130,45 @@ void main() {
     final m = (caught as QError).message;
     expect(m, contains('offline'));
     expect(m, isNot(contains('QError')));
+  });
+}
+
+void _contextTests() {
+  group('QError.context', () {
+    test('keeps prefix, original message and statusCode, no nested QError(',
+        () {
+      final inner = QError('boom', null, 503);
+      final e = QError.context('Sync failed', inner);
+      expect(e.message, 'Sync failed: boom');
+      expect(e.statusCode, 503);
+      expect(e.message, isNot(contains('QError(')));
+      expect(e.toString(),
+          isNot(contains('QError(message: Sync failed: QError(')));
+    });
+
+    test('plain error is stringified after the prefix', () {
+      final e = QError.context('Ctx', StateError('bad'));
+      expect(e.message, 'Ctx: Bad state: bad');
+      expect(e.statusCode, isNull);
+    });
+
+    test('DioException keeps status code', () {
+      final req = RequestOptions(path: '/x');
+      final dio = DioException(
+        requestOptions: req,
+        type: DioExceptionType.badResponse,
+        response: Response(requestOptions: req, statusCode: 500, data: {
+          'error': {'message': 'server down'}
+        }),
+      );
+      final e = QError.context('Ctx', dio);
+      expect(e.message, 'Ctx: server down');
+      expect(e.statusCode, 500);
+    });
+
+    test('QError.from returns the same QError', () {
+      final inner = QError('x');
+      expect(identical(QError.from(inner), inner), isTrue);
+    });
   });
 }

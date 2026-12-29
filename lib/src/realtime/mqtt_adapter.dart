@@ -364,7 +364,7 @@ class MqttRealtimeAdapter implements QPushAdapter {
     } catch (error, stackTrace) {
       _log('action failed: $error');
       errors.add(
-        QError('Realtime action failed: $error', stackTrace),
+        QError.context('Realtime action failed', error, stackTrace),
       );
     }
   }

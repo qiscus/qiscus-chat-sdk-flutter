@@ -135,7 +135,8 @@ class SyncRealtimeAdapter implements QRealtimeAdapter {
       return data.second.sortedByTimestamp();
     } catch (error, stackTrace) {
       logger.log('QRealtime(sync) -> message sync failed: $error');
-      errors.add(QError('Message synchronization failed: $error', stackTrace));
+      errors.add(
+          QError.context('Message synchronization failed', error, stackTrace));
       return [];
     }
   }
@@ -150,7 +151,8 @@ class SyncRealtimeAdapter implements QRealtimeAdapter {
       return data.second.toList();
     } catch (error, stackTrace) {
       logger.log('QRealtime(sync) -> event sync failed: $error');
-      errors.add(QError('Event synchronization failed: $error', stackTrace));
+      errors.add(
+          QError.context('Event synchronization failed', error, stackTrace));
       return [];
     }
   }

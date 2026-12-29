@@ -384,7 +384,7 @@ class RealtimeCoordinator {
       await loadConfig();
     } catch (error, stackTrace) {
       _log('cannot reload app config: $error');
-      errors.add(QError('Cannot reload app config: $error', stackTrace));
+      errors.add(QError.context('Cannot reload app config', error, stackTrace));
       scheduleConfigReload(attempt + 1);
       return;
     }

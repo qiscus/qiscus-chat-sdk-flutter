@@ -93,6 +93,7 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   List<String> get activeRealtimeAdapters => coordinator.activeRealtimeAdapters;
 
   Dio get dio => _dio;
+
   /// Internal. Mengaksesnya pada mode `phoenix` membuat [MqttClient] yang
   /// TIDAK disambungkan.
   @Deprecated('internal; null-safe access via realtime adapters')
@@ -164,8 +165,8 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
 
     return t2
         .map((it) => it.toList())
-        .tap((it) =>
-            _updateRoomParticipants(roomId, added: it.map((p) => p.id)))
+        .tap(
+            (it) => _updateRoomParticipants(roomId, added: it.map((p) => p.id)))
         .runOrThrow();
   }
 
@@ -713,7 +714,7 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
       }
     }, (error, stackTrace) {
       realtimeErrors$.add(
-        QError('Synchronization on resume failed: $error', stackTrace),
+        QError.context('Synchronization on resume failed', error, stackTrace),
       );
     });
 
@@ -721,7 +722,8 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
       _reconnectRealtimeOnResume();
     } catch (error, stackTrace) {
       realtimeErrors$.add(
-        QError('Realtime reconnect on resume failed: $error', stackTrace),
+        QError.context(
+            'Realtime reconnect on resume failed', error, stackTrace),
       );
     }
     return true;
