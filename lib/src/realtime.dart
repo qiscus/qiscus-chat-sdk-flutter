@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:async/async.dart';
 import 'package:dio/dio.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' show protected;
-import 'package:mqtt_client/mqtt_client.dart';
 
 import 'core.dart';
 import 'domain/domains.dart';
@@ -13,27 +12,42 @@ import 'impls/message/on-message-delivered-impl.dart';
 import 'impls/message/on-message-read-impl.dart';
 import 'impls/message/on-message-received-impl.dart';
 import 'impls/message/on-message-updated-impl.dart';
-import 'impls/mqtt-impls.dart';
+import 'impls/mqtt-impls.dart' show QMqttMessage;
 import 'impls/room/on-room-cleared.dart';
-import 'impls/sync.dart';
+import 'impls/sync.dart' show QRealtimeEvent;
+export 'realtime/merge.dart' show mergeRealtimeUpdates;
+import 'realtime/adapter.dart' show QRealtimeState;
+import 'realtime/coordinator.dart';
 import 'impls/user/on-user-presence-impl.dart';
 import 'impls/user/on-user-typing-impl.dart';
-import 'utils.dart';
 
 mixin QRealtimeService {
-  MqttClient get mqtt;
   Storage get storage;
   Dio get dio;
 
-  late final Stream<QMqttMessage> _mqttUpdates =
-      mqttUpdates().map((s) => s.transform(mqttExpandTransformer)).run(mqtt);
-
-  // mqtt_client snapshots callbacks at connect. Initialize only the bridge,
-  // leaving application message/receipt/typing streams lazy.
+  /// Pemilik tunggal mode realtime dan semua adapter (mqtt, phoenix, sync).
   @protected
-  void initializeMqttUpdates() {
-    _mqttUpdates;
-  }
+  late final RealtimeCoordinator coordinator = RealtimeCoordinator(
+    storage: storage,
+    dio: dio,
+    logger: Logger(storage),
+    errors: realtimeErrors$,
+    loadConfig: loadRealtimeConfig,
+    onMessage: (m) => syncMessageSubs?.add(m),
+    onEvent: syncEventSubs$.add,
+  );
+
+  /// Baca ulang `/sdk/config` ke storage; diisi oleh SDK.
+  @protected
+  Future<void> loadRealtimeConfig() async {}
+
+  /// `true` bila socket Phoenix tersambung dan `user:me` sudah di-join.
+  @protected
+  bool isPhoenixConnected() =>
+      coordinator.phoenixOrNull?.state == QRealtimeState.connected;
+
+  /// Gabungan semua adapter push untuk semua stream event realtime.
+  late final Stream<QMqttMessage> _realtimeUpdates = coordinator.pushEvents;
 
   /// Kegagalan pada jalur sinkronisasi REST - jalur cadangan yang dipakai saat
   /// koneksi realtime tidak mengirimkan apa pun.
@@ -69,97 +83,13 @@ mixin QRealtimeService {
     _sentMessageIds.add(messageId);
   }
 
-  Duration _interval() {
-    if (storage.token == null) return storage.syncInterval;
-    return mqtt.connectionStatus?.state == MqttConnectionState.connected
-        ? storage.syncIntervalWhenConnected
-        : storage.syncInterval;
-  }
+  /// Tujuan hasil sync publik (`synchronize()`); diisi oleh SDK.
+  @protected
+  StreamController<QMessage>? get syncMessageSubs => null;
 
-  // Bukan `async*`: generator `async*` yang sedang menunggu di `await for`
-  // baru berhenti (dan `cancel()`-nya baru selesai) saat mencapai `yield`
-  // berikutnya. Stream.periodic berhenti seketika saat di-cancel.
-  Stream<void> interval$() {
-    var accumulator = Duration(milliseconds: 0);
-    return Stream.periodic(
-      storage.accSyncInterval,
-      (_) => storage.accSyncInterval,
-    ).where((it) {
-      accumulator += it;
-      if (accumulator < _interval()) return false;
-      accumulator = Duration(milliseconds: 0);
-      return true;
-    });
-  }
+  Stream<QMessage> _synchronize() => coordinator.sync.messages;
 
-  /// Satu putaran sync REST tiap interval, hanya selama ada listener.
-  ///
-  /// Dulu ini generator `async*` dengan `await for`. `cancel()` pada generator
-  /// seperti itu baru selesai saat body mencapai `yield` berikutnya - padahal
-  /// loop ini jarang (atau, untuk sync event yang default-nya mati, tidak
-  /// pernah) `yield`. Ditambah `StreamGroup.mergeBroadcast` sengaja tidak
-  /// meng-cancel stream single-subscription saat listener terakhir pergi,
-  /// sehingga loop dan request HTTP-nya jalan terus seumur proses. Sekarang
-  /// stream-nya broadcast (di-cancel oleh `mergeBroadcast`) dan berhenti
-  /// seketika: `asyncExpand` + `Stream.fromFuture` tidak menunggu `yield`.
-  Stream<QMessage> _synchronize() {
-    return _whileListened(() => interval$()
-        // `storage.isLogin` WAJIB dibaca tiap putaran, bukan sekali saat stream
-        // dibuat: stream ini biasanya dibuat SEBELUM `setUser()` selesai, dan
-        // nilai yang terkunci `false` mematikan sync REST seumur proses.
-        .where((_) => storage.isSyncEnabled && storage.isLogin)
-        .asyncExpand((_) =>
-            Stream.fromFuture(_synchronizeOnce()).expand((it) => it)));
-  }
-
-  Future<List<QMessage>> _synchronizeOnce() async {
-    try {
-      var lastMessageId =
-          storage.currentUser?.lastMessageId ?? storage.lastMessageId;
-      var _data =
-          await synchronizeImpl(lastMessageId.toString()).run(dio).runOrThrow();
-
-      if (_data.second.isNotEmpty || _data.first != 0) {
-        storage.setLastMessageId(_data.first);
-      }
-      // Server mengirim batch dengan urutan menurun. Urutkan naik per
-      // timestamp supaya aplikasi menerima pesan terlama lebih dulu.
-      return _data.second.sortedByTimestamp();
-    } catch (error, stackTrace) {
-      realtimeErrors$.add(
-        QError('Message synchronization failed: $error', stackTrace),
-      );
-      return [];
-    }
-  }
-
-  /// Satu loop `sync_event` bersama untuk stream read/delivered/deleted/
-  /// cleared. Dulu tiap stream punya loop sendiri yang sama-sama menggeser
-  /// `lastEventId`, sehingga event yang diambil satu loop terlewat oleh loop
-  /// lain. Lihat juga [_synchronize] soal cancel.
-  late final Stream<QRealtimeEvent> _syncEvent$ = _whileListened(() =>
-      interval$()
-          .where((_) => storage.isSyncEventEnabled && storage.isLogin)
-          .asyncExpand((_) =>
-              Stream.fromFuture(_synchronizeEventOnce()).expand((it) => it)));
-
-  Stream<QRealtimeEvent> _synchronizeEvent() => _syncEvent$;
-
-  Future<List<QRealtimeEvent>> _synchronizeEventOnce() async {
-    try {
-      var lastEventId = storage.currentUser?.lastEventId ?? storage.lastEventId;
-      var data = await synchronizeEventImpl(lastEventId).run(dio).runOrThrow();
-
-      // Hanya maju: respons kosong (0) atau id lama tidak memundurkan cursor.
-      storage.setLastEventId(data.first);
-      return data.second.toList();
-    } catch (error, stackTrace) {
-      realtimeErrors$.add(
-        QError('Event synchronization failed: $error', stackTrace),
-      );
-      return [];
-    }
-  }
+  Stream<QRealtimeEvent> _synchronizeEvent() => coordinator.sync.events;
 
   Stream<QMessage> getMessageReceivedStream({
     required StreamController<QMessage> messageReceivedSubs$,
@@ -175,7 +105,7 @@ mixin QRealtimeService {
     return StreamGroup.mergeBroadcast([
       messageReceivedSubs$.stream.where(_isNotSentHere),
       _synchronize().where(_isNotSentHere),
-      _mqttUpdates.transform(mqttMessageReceivedTransformer),
+      _realtimeUpdates.transform(mqttMessageReceivedTransformer),
     ])
         .where((m) => seen.add(m.id))
         .tap((it) =>
@@ -210,7 +140,7 @@ mixin QRealtimeService {
     return StreamGroup.mergeBroadcast([
       _synchronizeEvent().transform(syncMessageReadTransformerImpl),
       syncEventSubs$.stream.transform(syncMessageReadTransformerImpl),
-      _mqttUpdates.transform(mqttMessageReadTransformerImpl),
+      _realtimeUpdates.transform(mqttMessageReadTransformerImpl),
     ]).transform(_applyReceipts());
   }
 
@@ -218,7 +148,7 @@ mixin QRealtimeService {
     return StreamGroup.mergeBroadcast([
       _synchronizeEvent().transform(syncMessageDeliveredTransformerImpl),
       syncEventSubs$.stream.transform(syncMessageDeliveredTransformerImpl),
-      _mqttUpdates.transform(mqttMessageDeliveredTransformerImpl),
+      _realtimeUpdates.transform(mqttMessageDeliveredTransformerImpl),
     ]).transform(_applyReceipts());
   }
 
@@ -247,7 +177,7 @@ mixin QRealtimeService {
     return StreamGroup.mergeBroadcast([
       _synchronizeEvent().transform(syncMessageDeletedTransformerImpl),
       syncEventSubs$.stream.transform(syncMessageDeletedTransformerImpl),
-      _mqttUpdates.transform(mqttMessageDeletedTransformerImpl)
+      _realtimeUpdates.transform(mqttMessageDeletedTransformerImpl)
     ])
         .map((state) => state.run(storage.messages))
         .tap((it) => storage.messages = it.second.toSet())
@@ -256,7 +186,7 @@ mixin QRealtimeService {
   }
 
   Stream<QMessage> getMessageUpdatedStream() {
-    return _mqttUpdates
+    return _realtimeUpdates
         .transform(mqttMessageUpdatedTransformerImpl)
         .map((state) => state.run(storage.messages))
         .tap((it) => storage.messages = it.second.toSet())
@@ -264,44 +194,20 @@ mixin QRealtimeService {
   }
 
   Stream<QUserTyping> getUserTypingStream() {
-    return _mqttUpdates.transform(mqttUserTypingTransformerImpl);
+    return _realtimeUpdates.transform(mqttUserTypingTransformerImpl);
   }
 
   Stream<QUserPresence> getUserPresenceStream() {
-    return _mqttUpdates.transform(mqttUserPresenceTransformerImpl);
+    return _realtimeUpdates.transform(mqttUserPresenceTransformerImpl);
   }
 
   Stream<int> getRoomClearedStream() {
     return StreamGroup.mergeBroadcast([
       _synchronizeEvent().transform(syncRoomClearedTransformerImpl),
       syncEventSubs$.stream.transform(syncRoomClearedTransformerImpl),
-      _mqttUpdates.transform(mqttRoomClearedTransformerImpl),
+      _realtimeUpdates.transform(mqttRoomClearedTransformerImpl),
     ]);
   }
-}
-
-/// Stream broadcast yang menjalankan [source] hanya selama ada listener:
-/// di-listen saat listener pertama datang, di-cancel saat listener terakhir
-/// pergi, dan dibuat ulang bila ada listener lagi.
-///
-/// `StreamGroup.mergeBroadcast` hanya meng-cancel stream anggota yang
-/// broadcast; stream single-subscription dibiarkan jalan terus.
-Stream<T> _whileListened<T>(Stream<T> Function() source) {
-  StreamSubscription<T>? subscription;
-  late StreamController<T> controller;
-  controller = StreamController<T>.broadcast(
-    onListen: () {
-      subscription = source().listen(
-        controller.add,
-        onError: controller.addError,
-      );
-    },
-    onCancel: () {
-      subscription?.cancel().ignore();
-      subscription = null;
-    },
-  );
-  return controller.stream;
 }
 
 /// Id pesan yang sudah diteruskan ke aplikasi. Dibatasi supaya tidak tumbuh

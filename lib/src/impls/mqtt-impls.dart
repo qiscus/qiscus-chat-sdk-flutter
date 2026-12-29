@@ -232,7 +232,7 @@ Reader<MqttClient, IOEither<QError, Unit>> mqttSendEvent(
         mqtt.publishMessage(topic, MqttQos.atLeastOnce, p);
         return unit;
       },
-      (e, st) => QError(e.toString(), st),
+      (e, st) => QError.from(e, st),
     );
   });
 }

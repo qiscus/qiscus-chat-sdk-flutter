@@ -1,13 +1,14 @@
 library qiscus_chat_sdk;
 
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:fpdart/fpdart.dart';
-import 'package:mqtt_client/mqtt_client.dart';
+import 'package:mqtt_client/mqtt_client.dart'
+    show MqttClient, MqttConnectionState;
 
 import 'app_config/app_config.dart';
 import 'app_lifecycle.dart';
@@ -22,8 +23,6 @@ import 'impls/message/get-message-impl.dart';
 import 'impls/message/send-message-impl.dart';
 import 'impls/message/update-message-impl.dart';
 import 'impls/message/update-message-status-impl.dart';
-import 'impls/mqtt-impls.dart';
-import 'impls/room-topic-subscriptions.dart';
 import 'impls/room/add-participants.dart';
 import 'impls/room/chat-user-impl.dart';
 import 'impls/room/clear-messages-impl.dart';
@@ -36,56 +35,73 @@ import 'impls/room/get-file-list-impl.dart';
 import 'impls/room/get-participants-impl.dart';
 import 'impls/room/get-room-with-messages-impl.dart';
 import 'impls/room/get-total-unread-count-impl.dart';
-import 'impls/room/publish-custom-event-impl.dart';
 import 'impls/room/remove-participant-impl.dart';
 import 'impls/room/update-chat-room-impl.dart';
-import 'impls/sync.dart';
 import 'impls/user/block-user-impl.dart';
 import 'impls/user/get-blocked-users-impl.dart';
 import 'impls/user/get-nonce-impl.dart';
 import 'impls/user/get-user-data-impl.dart';
 import 'impls/user/get-users-impl.dart';
-import 'impls/user/publish-online-presence-impl.dart';
-import 'impls/user/publish-user-typing-impl.dart';
 import 'impls/user/register-device-token-impl.dart';
 import 'impls/user/set-user-impl.dart';
 import 'impls/user/unblock-user-impl.dart';
 import 'impls/user/update-user-impl.dart';
 import 'realtime.dart';
+import 'realtime/adapter.dart' show RealtimeMode;
+import 'realtime/phoenix_adapter.dart' show PhoenixTransport;
 import 'utils.dart';
 
 class QiscusSDK with QRealtimeService implements IQiscusSDK {
   static final instance = QiscusSDK();
   var _storage = Storage();
-  Tuple2<MqttClient, Storage> get _deps => Tuple2(_mqtt, _storage);
   late final Logger _logger = Logger(_storage);
   late final Dio _dio = getDio.run(Tuple2(_storage, _logger));
-  late final MqttClient _mqtt = _createMqtt();
-  late final MqttConnectionTracker _mqttTracker = MqttConnectionTracker(_mqtt);
+  @override
+  Future<void> loadRealtimeConfig() => _loadAppConfig();
 
-  MqttClient _createMqtt() {
-    final mqtt = getMqttClient(_storage);
-    observeMqttSubscribeErrors(mqtt, realtimeErrors$.add);
-    // Dipasang setelah pelapor error supaya penolakan wildcard room yang
-    // ditangani fallback per peserta tidak dilaporkan ke `onRealtimeError()`
-    // sebagai error setiap kali room dibuka. `Debug` (bila aktif) tetap
-    // melihat semua kegagalan karena memasang callback-nya belakangan.
-    final reportFailure = mqtt.onSubscribeFail;
-    mqtt.onSubscribeFail = (topic) {
-      // Kegagalan lokal (request tidak terkirim, mis. terputus) bukan bukti
-      // broker menolak wildcard; jangan pindah ke fallback karenanya.
-      if (!mqttSubscribeInProgress(mqtt) &&
-          _roomTopicSubs.isPendingWildcard(topic)) {
-        _roomTopicSubs.onSubscribeFail(topic).ignore();
-        return;
-      }
-      reportFailure?.call(topic);
-    };
-    return mqtt;
+  Future<void> _loadAppConfig() {
+    return appConfigUseCase
+        .run(_dio)
+        .map((s) => s.run(_storage))
+        .map((it) => _storage = it.second)
+        .runOrThrow();
   }
 
+  /// Hanya untuk test: ganti transport WebSocket Phoenix dan waktu tunggu.
+  /// Harus dipanggil sebelum adapter Phoenix pertama dibuat.
+  @visibleForTesting
+  void debugConfigureRealtime({
+    PhoenixTransport? transport,
+    Random? random,
+    Duration? heartbeat,
+    Duration Function()? configReloadDelay,
+    bool allowInsecureGateway = false,
+  }) {
+    coordinator.debugConfigure(
+      allowInsecureGateway: allowInsecureGateway,
+      transport: transport,
+      random: random,
+      heartbeat: heartbeat,
+      configReloadDelay: configReloadDelay,
+    );
+  }
+
+  /// Transport realtime yang sedang dipakai, hasil `/sdk/config`. `mqtt`
+  /// bila field tidak ada, tidak dikenal, `realtime_url` kosong, atau
+  /// `enableRealtimeGateway: false` pada [setupWithCustomServer]. Untuk
+  /// adapter yang benar-benar aktif lihat [activeRealtimeAdapters].
+  RealtimeMode get realtimeMode => coordinator.mode;
+
+  /// Nama adapter realtime yang sedang aktif: `sync` plus `mqtt` dan/atau
+  /// `phoenix`.
+  List<String> get activeRealtimeAdapters => coordinator.activeRealtimeAdapters;
+
   Dio get dio => _dio;
-  MqttClient get mqtt => _mqtt;
+
+  /// Internal. Mengaksesnya pada mode `phoenix` membuat [MqttClient] yang
+  /// TIDAK disambungkan.
+  @Deprecated('internal; null-safe access via realtime adapters')
+  MqttClient get mqtt => coordinator.mqttClient;
   String? get appId => _storage.appId;
   QAccount? get currentUser => _storage.currentUser;
   bool get isLogin => currentUser != null;
@@ -98,6 +114,9 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
 
   late final StreamController<QMessage> _messageReceivedSubs$ =
       StreamController();
+
+  @override
+  StreamController<QMessage>? get syncMessageSubs => _messageReceivedSubs$;
 
   late final Stream<QMessage> _messageReceived$ = getMessageReceivedStream(
     markAsDelivered: markAsDelivered,
@@ -115,9 +134,16 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   Stream<MqttConnectionState?> _connection$() async* {
     yield* Stream.periodic(
       const Duration(milliseconds: 300),
-      (_) => _mqtt.connectionStatus?.state,
+      (_) => _realtimeConnectionState(),
     ).distinct();
   }
+
+  /// Status koneksi untuk `onConnected()`/`onDisconnected()`/
+  /// `onReconnecting()`. Pada mode `mqtt` persis status MQTT; pada `both`
+  /// tersambung bila salah satu tersambung; pada `phoenix` mengikuti socket
+  /// Phoenix.
+  MqttConnectionState? _realtimeConnectionState() =>
+      coordinator.connectionState;
 
   Stream<void> get _mqttDisconnected =>
       _connection$().where((it) => it == MqttConnectionState.disconnected);
@@ -143,8 +169,8 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
 
     return t2
         .map((it) => it.toList())
-        .tap((it) =>
-            _updateRoomParticipants(roomId, added: it.map((p) => p.id)))
+        .tap(
+            (it) => _updateRoomParticipants(roomId, added: it.map((p) => p.id)))
         .runOrThrow();
   }
 
@@ -173,9 +199,8 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
 
   Future<void> clearUser() async {
     _appResume.detach();
-    _roomTopicSubs.clear();
     _storage.clear();
-    _mqtt.disconnect();
+    await coordinator.onLogout();
   }
 
   Future<QChatRoom> createChannel({
@@ -504,29 +529,21 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   Future<void> publishCustomEvent({
     required int roomId,
     required Json payload,
-  }) async {
-    await _doOnConnected(() {
-      publishCustomEventImpl(roomId, payload).run(_mqtt).runOrThrow();
-    });
+  }) {
+    return coordinator.publishCustomEvent(roomId, payload);
   }
 
   Future<void> publishOnlinePresence({
     required bool isOnline,
-  }) async {
-    await _doOnConnected(() {
-      publishOnlinePresenceImpl(isOnline).run(_deps).runOrThrow();
-    });
+  }) {
+    return coordinator.publishOnlinePresence(isOnline);
   }
 
   Future<void> publishTyping({
     required int roomId,
     bool? isTyping = true,
-  }) async {
-    await _doOnConnected(() {
-      publishUserTypingImpl(roomId: roomId, isTyping: isTyping)
-          .run(_deps)
-          .runOrThrow();
-    });
+  }) {
+    return coordinator.publishTyping(roomId, isTyping);
   }
 
   Future<bool> registerDeviceToken({
@@ -701,7 +718,7 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
       }
     }, (error, stackTrace) {
       realtimeErrors$.add(
-        QError('Synchronization on resume failed: $error', stackTrace),
+        QError.context('Synchronization on resume failed', error, stackTrace),
       );
     });
 
@@ -709,39 +726,14 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
       _reconnectRealtimeOnResume();
     } catch (error, stackTrace) {
       realtimeErrors$.add(
-        QError('Realtime reconnect on resume failed: $error', stackTrace),
+        QError.context(
+            'Realtime reconnect on resume failed', error, stackTrace),
       );
     }
     return true;
   }
 
-  void _reconnectRealtimeOnResume() {
-    if (!_storage.isRealtimeEnabled || _storage.isRealtimeManuallyClosed) {
-      return;
-    }
-    if (_mqttIsConnected) return;
-
-    // Status dilacak SDK sendiri lewat callback publik mqtt_client; lihat
-    // [MqttConnectionTracker]. Memanggil `connect()` saat auto reconnect
-    // berjalan membuat dua koneksi dengan client id yang sama yang saling
-    // menendang.
-    _mqttTracker.install();
-    if (!_mqttTracker.hasConnected) {
-      // Belum pernah connect, connect awal gagal (`faulted`), atau sudah
-      // disconnect. mqtt_client hanya auto reconnect setelah koneksi pertama
-      // sukses, jadi tanpa ini kondisi ini tidak pernah pulih sendiri.
-      if (_mqtt.connectionStatus?.state == MqttConnectionState.connecting) {
-        return; // connect awal masih berjalan, punya timeout sendiri
-      }
-      _connectMqtt().ignore();
-    } else if (!_mqttTracker.autoReconnectInProgress) {
-      if (_mqtt.autoReconnect) {
-        _mqtt.doAutoReconnect();
-      } else {
-        _connectMqtt().ignore();
-      }
-    }
-  }
+  void _reconnectRealtimeOnResume() => coordinator.onAppResumed();
 
   Future<void> setup(String appId) {
     return setupWithCustomServer(appId);
@@ -754,8 +746,12 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
     String brokerLbUrl = defaultBrokerLbUrl,
     int syncInterval = defaultSyncInterval,
     int syncIntervalWhenConnected = defaultSyncIntervalWhenConnected,
+
+    /// `false` mengabaikan `realtime_transport` dari server dan tetap MQTT.
+    bool enableRealtimeGateway = true,
   }) async {
     _storage.appId = appId;
+    _storage.enableRealtimeGateway = enableRealtimeGateway;
     _storage.baseUrl = baseUrl;
     _storage.brokerUrl = brokerUrl;
     _storage.brokerLbUrl = brokerLbUrl;
@@ -763,12 +759,10 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
     _storage.syncIntervalWhenConnected = syncIntervalWhenConnected.milliseconds;
 
     try {
-      await appConfigUseCase
-          .run(_dio)
-          .map((s) => s.run(_storage))
-          .map((it) => _storage = it.second)
-          .runOrThrow();
+      await _loadAppConfig();
     } catch (_) {}
+    // Setup ulang setelah login bisa mengubah transport.
+    coordinator.applyConfigChange();
   }
 
   Future<QAccount> setUser({
@@ -807,7 +801,7 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
           _storage = data.second;
           return data.first;
         })
-        .tap((_) => _connectMqtt())
+        .tap((_) => coordinator.onLogin())
         .tap((_) => _attachAppResume())
         .runOrThrow();
   }
@@ -820,124 +814,17 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
           _storage = data.second;
           return data.first;
         })
-        .tap((_) => _connectMqtt())
+        .tap((_) => coordinator.onLogin())
         .tap((_) => _attachAppResume())
         .runOrThrow();
   }
 
-  Stream<MqttConnectionState> _connectionState() async* {
-    const duration = Duration(milliseconds: 100);
-    var stream = Stream.periodic(duration, (_) => _mqtt.connectionStatus?.state)
-        .where((v) => v != null)
-        .cast<MqttConnectionState>()
-        .distinct();
-
-    yield* stream;
-  }
-
-  Future<void> _connected() async {
-    if (storage.isRealtimeEnabled == false ||
-        storage.isRealtimeManuallyClosed == true) {
-      return;
-    }
-    var stream = _connectionState();
-
-    return stream
-        .firstWhere((v) => v == MqttConnectionState.connected)
-        .then((_) => null);
-  }
-
-  bool get _mqttIsConnected =>
-      _mqtt.connectionStatus?.state == MqttConnectionState.connected;
-
-  /// Batas tunggu koneksi realtime siap sebelum sebuah aksi realtime dilepas.
-  ///
-  /// Sebelumnya 1 detik. Nilai itu terlalu ketat untuk jaringan seluler:
-  /// handshake TLS ke realtime server sering lebih dari 1 detik, dan begitu
-  /// lewat batas, `cb` di-skip DIAM-DIAM tanpa retry. Karena rutin connect-nya
-  /// membungkus SELURUH pendaftaran channel milik user di dalam
-  /// `_doOnConnected`, timeout ini bisa membuat aplikasi tidak pernah
-  /// mendaftar ke channel apa pun sejak login - bukan hanya bermasalah setelah
-  /// reconnect.
-  static const _connectedTimeout = Duration(seconds: 10);
-
-  Future<void> _doOnConnected(void Function() cb) async {
-    try {
-      await _connected().timeout(_connectedTimeout).then((_) {
-        if (_mqttIsConnected) {
-          cb();
-        }
-      }).ignoreAwaited();
-    } on TimeoutException catch (error, stackTrace) {
-      realtimeErrors$.add(
-        QError(
-          'Timed out after ${_connectedTimeout.inSeconds}s waiting for the'
-          ' realtime connection; the pending realtime action was skipped.'
-          ' ($error)',
-          stackTrace,
-        ),
-      );
-    } catch (error, stackTrace) {
-      realtimeErrors$.add(
-        QError('Realtime action failed: $error', stackTrace),
-      );
-    }
-  }
-
-  Future<void> _connectMqtt() async {
-    if (_storage.isRealtimeEnabled) {
-      initializeMqttUpdates();
-      _mqttTracker.install(); // sebelum connect: callback di-snapshot
-      await _mqtt.connect().ignoreAwaited();
-    }
-
-    await _doOnConnected(() {
-      var token = _storage.token!;
-      var r1 = mqttSubscribeTopic(TopicBuilder.messageNew(token));
-      var r2 = mqttSubscribeTopic(TopicBuilder.messageUpdated(token));
-      var r3 = mqttSubscribeTopic(TopicBuilder.notification(token));
-      r1.run(_mqtt).runOrThrow();
-      r2.run(_mqtt).runOrThrow();
-      r3.run(_mqtt).runOrThrow();
-    });
-  }
-
-  void subscribeChatRoom(QChatRoom room) async {
-    var participants = room.participants.map((it) => it.id).toSet();
-    await _doOnConnected(() {
-      _roomTopicSubs.add(room.id, room.uniqueId, participants);
-    });
+  void subscribeChatRoom(QChatRoom room) {
+    coordinator.subscribeRoom(room);
   }
 
   void unsubscribeChatRoom(QChatRoom room) {
-    _doOnConnected(() => _roomTopicSubs.remove(room.id)).ignore();
-  }
-
-  /// Subscription topic receipt/typing per room; wildcard dulu, topic per
-  /// peserta bila broker menolak wildcard (lihat [RoomTopicSubscriptions]).
-  late final _roomTopicSubs = RoomTopicSubscriptions(
-    subscribe: (topic) => mqttSubscribeTopic(topic).run(_mqtt).run(),
-    unsubscribe: (topic) => mqttUnsubscribeTopic(topic).run(_mqtt).run(),
-    currentUserId: () => _storage.currentUser?.id,
-    fetchParticipants: _fetchParticipantIds,
-  );
-
-  Future<Set<String>> _fetchParticipantIds(String roomUniqueId) async {
-    if (roomUniqueId.isEmpty) return {};
-    // `tryCatch` melempar ulang QError dari `sendApiRequest`, jadi kegagalan
-    // bisa datang sebagai exception, bukan hanya Left.
-    try {
-      var result = await getParticipantsImpl(
-        roomUniqueId,
-        limit: RoomTopicSubscriptions.maxParticipantTopics,
-      ).run(_dio).run();
-      return result.match<Set<String>>(
-        (_) => <String>{},
-        (it) => it.map((p) => p.id).toSet(),
-      );
-    } catch (_) {
-      return {};
-    }
+    coordinator.unsubscribeRoom(room);
   }
 
   /// Perbarui topic room yang sedang di-subscribe setelah peserta berubah
@@ -948,94 +835,33 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
     Iterable<String> added = const [],
     Iterable<String> removed = const [],
   }) {
-    _doOnConnected(() => _roomTopicSubs.updateParticipants(
-          roomId,
-          added: added,
-          removed: removed,
-        )).ignore();
+    coordinator.updateRoomParticipants(roomId, added: added, removed: removed);
   }
 
   Stream<Json> subscribeCustomEvent({
     required int roomId,
-  }) async* {
-    var controller = StreamController<Json>();
-    await _doOnConnected(() {
-      var topic = TopicBuilder.customEvent(roomId);
-      var stream = mqttSubscribeTopic(topic)
-          .call(mqttForTopic(topic))
-          .run(_mqtt)
-          .run()
-          .map((data) => jsonDecode(data.payload) as Json);
-      controller.addStream(stream);
-    });
-
-    yield* controller.stream;
+  }) {
+    return coordinator.subscribeCustomEvent(roomId);
   }
 
   void unsubscribeCustomEvent({required int roomId}) {
-    _doOnConnected(() {
-      var topic = TopicBuilder.customEvent(roomId);
-      mqttUnsubscribeTopic(topic).run(_mqtt).run();
-    }).ignore();
+    coordinator.unsubscribeCustomEvent(roomId);
   }
 
   void subscribeUserOnlinePresence(String userId) {
-    _doOnConnected(() {
-      mqttSubscribeTopic(TopicBuilder.presence(userId)).run(_mqtt).runOrThrow();
-    }).ignore();
+    coordinator.subscribeUserOnlinePresence(userId);
   }
 
   void unsubscribeUserOnlinePresence(String userId) {
-    _doOnConnected(() {
-      mqttUnsubscribeTopic(TopicBuilder.presence(userId)).run(_mqtt).run();
-    }).ignore();
+    coordinator.unsubscribeUserOnlinePresence(userId);
   }
 
-  void synchronize({String? lastMessageId}) async {
-    // Tanpa argumen, pakai cursor yang sama dengan loop sync. Dulu `null`
-    // diteruskan apa adanya sehingga parameter `last_received_comment_id`
-    // hilang dari request dan cursor diabaikan.
-    var cursor = lastMessageId ??
-        (_storage.currentUser?.lastMessageId ?? _storage.lastMessageId)
-            .toString();
-    await _runSync(() async {
-      var r = await synchronizeImpl(cursor).run(_dio).runOrThrow();
-      // `setLastMessageId` hanya maju dan ikut memperbarui
-      // `currentUser.lastMessageId`, yang dibaca lebih dulu oleh loop sync.
-      // Respons kosong (0) atau id lama tidak memundurkan cursor.
-      _storage.setLastMessageId(r.first);
-      r.second.sortedByTimestamp().forEach(_messageReceivedSubs$.sink.add);
-    });
+  void synchronize({String? lastMessageId}) {
+    coordinator.sync.synchronize(lastMessageId: lastMessageId).ignore();
   }
 
-  void synchronizeEvent({String? lastEventId}) async {
-    // Tanpa argumen, pakai cursor yang sama dengan loop sync event.
-    var cursor = int.tryParse(lastEventId ?? '') ??
-        (_storage.currentUser?.lastEventId ?? _storage.lastEventId);
-    await _runSync(() async {
-      var r = await synchronizeEventImpl(cursor).run(_dio).runOrThrow();
-      // Dulu hasilnya dibuang: event tidak pernah sampai ke stream SDK dan
-      // cursor tidak maju. Cursor hanya maju, sama seperti loop sync event.
-      _storage.setLastEventId(r.first);
-      r.second.forEach(syncEventSubs$.add);
-    });
-  }
-
-  /// Jalankan sync publik tanpa pernah melempar error.
-  ///
-  /// `synchronize()`/`synchronizeEvent()` bertipe `void ... async`, jadi error
-  /// yang lolos menjadi uncaught async error di zone aplikasi. `tryCatch`
-  /// (lib/src/core.dart) melempar ulang semua error selain `DioException`,
-  /// termasuk `QError` dari `sendApiRequest` - artinya setiap request yang
-  /// gagal. Semua kegagalan kini hanya dilaporkan lewat `onRealtimeError()`.
-  Future<void> _runSync(Future<void> Function() body) async {
-    try {
-      await body();
-    } catch (error, stackTrace) {
-      realtimeErrors$.add(
-        error is QError ? error : QError(error.toString(), stackTrace),
-      );
-    }
+  void synchronizeEvent({String? lastEventId}) {
+    coordinator.sync.synchronizeEvent(lastEventId: lastEventId).ignore();
   }
 
   Future<QUser> unblockUser({required String userId}) {
@@ -1145,7 +971,7 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
 
     try {
       storage.isRealtimeManuallyClosed = true;
-      _mqtt.disconnect();
+      await coordinator.close();
       return true;
     } catch (_) {
       return false;
@@ -1159,9 +985,7 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
 
     try {
       storage.isRealtimeManuallyClosed = false;
-      initializeMqttUpdates();
-      await _mqtt.connect().timeout(const Duration(seconds: 1));
-      return true;
+      return await coordinator.open();
     } catch (_) {
       return false;
     }
@@ -1318,12 +1142,6 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
   /// instance milik aplikasi.
   void _storeMessages(Iterable<QMessage> messages) {
     _storage.messages = {..._storage.messages, ...messages};
-  }
-}
-
-extension _IOEither<L extends QError, R> on IOEither<L, R> {
-  R runOrThrow() {
-    return run().toThrow();
   }
 }
 
