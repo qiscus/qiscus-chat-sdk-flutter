@@ -389,6 +389,11 @@ class PhoenixRealtimeClient {
   }
 
   Future<void> _connect(int gen) async {
+    if (url().trim().isEmpty) {
+      _log('no valid gateway url; not connecting');
+      _scheduleRetry(gen);
+      return;
+    }
     String? token;
     try {
       token = await fetchSocketToken();
@@ -408,11 +413,21 @@ class PhoenixRealtimeClient {
     }
 
     PhoenixConnection conn;
+    Future<PhoenixConnection>? pending;
     try {
-      conn = await _transport.connect(_socketUri(token)).timeout(openTimeout);
+      pending = _transport.connect(_socketUri(token));
+      conn = await pending.timeout(openTimeout);
     } catch (error) {
+      // `timeout` tidak membatalkan connect: socket yang terlambat terbuka
+      // harus ditutup supaya tidak ikut terhitung ke batas socket per user.
+      pending
+          ?.then<void>(
+            (late) => late.close().catchError((Object _) {}).ignore(),
+            onError: (Object _) {},
+          )
+          .ignore();
       if (gen != _generation) return;
-      _log('socket connect failed: $error');
+      _log('socket connect failed (${error.runtimeType})');
       _scheduleRetry(gen);
       return;
     }
@@ -426,7 +441,8 @@ class PhoenixRealtimeClient {
     _userJoined = false;
     _sub = conn.incoming.listen(
       (frame) => _onFrame(conn, gen, frame),
-      onError: (Object error) => _socketDown(conn, gen, 'error: $error'),
+      onError: (Object error) =>
+          _socketDown(conn, gen, 'error: ${error.runtimeType}'),
       onDone: () => _socketDown(conn, gen, 'close'),
       cancelOnError: true,
     );
@@ -562,7 +578,7 @@ class PhoenixRealtimeClient {
         handler(payload is Map ? payload.cast<String, dynamic>() : {});
       }
     } catch (error) {
-      _log('bad frame: $error');
+      _log('bad frame (${error.runtimeType})');
     }
   }
 
@@ -612,7 +628,11 @@ class PhoenixRealtimeClient {
     }
 
     _replies[ref] = (status, response) {
-      if (status != 'ok') _log('join $topic failed: ${jsonEncode(response)}');
+      if (status != 'ok') {
+        // Tanpa email/id di log: hanya jenis topic dan alasan.
+        final reason = response is Map ? response['reason'] : null;
+        _log('join ${topic.split(':').first} failed: $reason');
+      }
       finish(status == 'ok' ? 'ok' : 'error', response);
     };
     _later(joinTimeout, () => finish('timeout'));

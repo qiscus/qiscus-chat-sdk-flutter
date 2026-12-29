@@ -10,8 +10,7 @@
   after a live socket closes), 10 s socket/token timeouts, `realtime_token`
   403 stops the reconnect loop and emits `QError(statusCode: 403)` on
   `realtimeErrors$`, `bye` handling, room join refusal reasons, own typing
-  echo dropped, tokens redacted from SDK logs, config reload retry 2, 5, 10,
-  30, 60 s
+  echo dropped, config reload retry 2, 5, 10, 30, 60 s
 - online presence and custom room events now work in `phoenix` and `both`
   mode (they were no-ops with one `QError` per feature in `phoenix`).
   Presence: `subscribeUserOnlinePresence(id)` joins `presence:<id>` and the
@@ -40,47 +39,23 @@
   `presence_disabled` no more presence joins until the next socket. In
   `phoenix` mode custom events need the gateway flag
   (`CUSTOM_EVENTS_ENABLED`): when the gateway answers `unsupported` the app
-  is told once per SDK instance on `realtimeErrors# 2.4.0
-
-- refactor realtime into three adapters (`mqtt`, `sync`, `phoenix`) behind a
-  `RealtimeCoordinator`. `sync` is always on; `mqtt` and `phoenix` are push
-  adapters chosen from `/sdk/config`. For `phoenix`/`unknown` without
-  `realtime_url`, MQTT is used only when `enable_realtime` is true and the
-  broker is not `realtime-disabled.invalid`, otherwise sync only.
-  `QiscusSDK.mqtt` is deprecated
-- phoenix wire spec rev 2: backoff 1, 2, 5, 10, 30 s x 0.5..1.0 (200..5000 ms
-  after a live socket closes), 10 s socket/token timeouts, `realtime_token`
-  403 stops the reconnect loop and emits `QError(statusCode: 403)` on
-  `realtimeErrors$`, `bye` handling, room join refusal reasons, own typing
-  echo dropped, tokens redacted from SDK logs, config reload retry 2, 5, 10,
-  30, 60 s
-- online presence and custom room events now work in `phoenix` and `both`
-  mode (they were no-ops with one `QError` per feature in `phoenix`).
-  Presence: `subscribeUserOnlinePresence(id)` joins `presence:<id>` and the
-  gateway `presence` push (`user`, `online`, `ts`) is mapped to the
-  existing `onUserOnlinePresence` stream (`QUserPresence`, `lastSeen` =
-  `ts`); `unsubscribeUserOnlinePresence` leaves it. A join refused with
-  `presence_disabled` is not retried on that socket and raises no error.
-  `publishOnlinePresence` is a no-op in `phoenix` (the gateway derives
-  presence from `user:me`) and publishes on MQTT only in `both`; in `both`
-  the same state seen on both transports within 3 s is delivered once.
-  Custom events (same flow as sdk-js): `publishCustomEvent` pushes
-  `custom_event` `{data}` on `room:<id>`; it never throws for gateway
-  failures (`too_large`, `rate_limited`, `bad_payload`, `unavailable`,
-  `unsupported` are only logged). If the room is not joined yet the event is
-  queued (max 10 per room, oldest dropped, one push per 200 ms, 5 s TTL) and
-  the room is joined for it, then released once the queue is empty (the room
-  stays joined while a chat room or a custom event subscription uses it). In
-  `both` it is sent on both transports and is not queued for the gateway.
-  `subscribeCustomEvent` yields the map the peer published (the gateway's
-  `{sender, data}` is unwrapped to `data`); in `both` a copy from the other
-  transport is dropped (key: room + canonical JSON of the data, 5 s). The
-  custom event and presence subscriptions are kept across a transport change
-  (`phoenix` <-> `mqtt`/`both`) and the same stream keeps delivering. A
-  `room_left` from the gateway drops that room's custom event subscription.
- (a `QError`, no room or
+  is told once per SDK instance on `realtimeErrors$` (a `QError`, no room or
   user ids); `publishCustomEvent` still completes normally. No notice in
   `both`/`mqtt`. `mqtt` mode behaviour is unchanged
+- phoenix review fixes: `setUser(B)` without `clearUser()` now reopens the
+  gateway socket with the new user's token and forgets the old user's rooms
+  and presence watches; `realtime_url` (like `results.url`) is only used when
+  it is `wss://` without userinfo/query/fragment, otherwise the SDK does not
+  connect to the gateway (`ws://` only through
+  `debugConfigureRealtime(allowInsecureGateway: true)`); a custom event queue
+  for a room that never joins is dropped after the 5 s TTL and the room is
+  released; a WebSocket that opens after the open timeout is closed; debug
+  logs no longer contain emails or frame contents
+- tokens are redacted from SDK debug logs per key (`qiscus-sdk-token`,
+  `token`, `identity_token`, `password`, `authorization`, ...) in log lines,
+  the logged curl command and the verbose HTTP log; the verbose HTTP log is
+  now `RedactedDioLogger` instead of `PrettyDioLogger` (one entry per message,
+  no table drawing)
 
 - add opt-in qismo-realtime (Phoenix Channels) transport. `/sdk/config` may
   now return `realtime_transport` (`mqtt` | `both` | `phoenix`) and
@@ -91,7 +66,8 @@
   Phoenix only. The gateway events `transport_changed` (reloads `/config` and
   switches `mqtt` <-> `both` <-> `phoenix` without restart), `resync` (REST
   sync after a random jitter) and `room_left` are handled, and the socket
-  reconnects with exponential backoff (1s, x2, 30s cap) and a fresh token.
+  reconnects with backoff (1, 2, 5, 10, 30 s, jittered; see the wire spec item
+  below) and a fresh token.
   The Phoenix client is a small hand written V2 serializer on `dart:io`
   `WebSocket`: no new dependency and no SDK constraint change
 - `phoenix` mode does not support channel rooms (not offered by the gateway).

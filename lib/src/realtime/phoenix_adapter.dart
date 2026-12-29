@@ -22,9 +22,12 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
     PhoenixTransport transport = const WebSocketPhoenixTransport(),
     Random? random,
     Duration heartbeat = const Duration(seconds: 30),
+    this.allowInsecureGateway = false,
   }) {
     client = PhoenixRealtimeClient(
-      url: () => _socketUrl ?? storage.realtimeUrl,
+      // Kosong bila bukan wss (SPEC §2.1/S6): klien tidak menyambung.
+      url: () =>
+          _socketUrl ?? _validGatewayUrl(storage.realtimeUrl.trim()) ?? '',
       ownUser: () => storage.userId,
       fetchSocketToken: () => _fetchToken('realtime_token'),
       fetchRoomToken: (roomId) =>
@@ -52,6 +55,8 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
     });
   }
 
+  /// Hanya untuk test (`debugConfigureRealtime`): izinkan `ws://`.
+  final bool allowInsecureGateway;
   final Storage storage;
   final Dio dio;
   final Logger logger;
@@ -69,6 +74,7 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
   final _roomSources = <int, Set<String>>{};
   final _queues = <int, List<_QueuedEvent>>{};
   final _drainTimers = <int, Timer>{};
+  final _expiryTimers = <int, Timer>{};
 
   /// Pemberitahuan `unsupported` (SPEC D10) hanya sekali per instance SDK
   /// (adapter hidup selama SDK), dan hanya bila pemanggil di mode `phoenix`.
@@ -135,6 +141,10 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
       timer.cancel();
     }
     _drainTimers.clear();
+    for (final timer in _expiryTimers.values) {
+      timer.cancel();
+    }
+    _expiryTimers.clear();
     for (final id in _queues.keys.toList()) {
       _dropQueue(id, 'stopped');
     }
@@ -216,7 +226,11 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
           'dropping oldest');
     }
     q.add(_QueuedEvent(data, DateTime.now().add(customEventTtl)));
-    if (joined) _flushCustomEvents(roomId);
+    if (joined) {
+      _flushCustomEvents(roomId);
+    } else {
+      _armExpiry(roomId);
+    }
   }
 
   void _flushCustomEvents(int roomId) {
@@ -245,6 +259,7 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
         return;
       }
       _queues.remove(roomId);
+      _expiryTimers.remove(roomId)?.cancel();
       // Chat atau langganan custom event mungkin masih memakai room.
       releaseRoom(roomId, 'publish');
     }
@@ -252,7 +267,34 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
     step();
   }
 
+  /// Room yang tak kunjung tergabung (join ditolak/5xx) tidak boleh diminta
+  /// selamanya: setelah TTL item kedaluwarsa dibuang, dan bila antrean habis
+  /// sumber `publish` dilepas.
+  void _armExpiry(int roomId) {
+    if (_expiryTimers.containsKey(roomId)) return;
+    _expiryTimers[roomId] = Timer(customEventTtl, () {
+      _expiryTimers.remove(roomId);
+      final q = _queues[roomId];
+      if (q == null) return;
+      final now = DateTime.now();
+      final before = q.length;
+      q.removeWhere((e) => !e.expiry.isAfter(now));
+      if (q.length != before) {
+        logger.log('QRealtime(phoenix) -> custom_event expired in queue: '
+            'dropped ${before - q.length}');
+      }
+      if (q.isEmpty) {
+        _drainTimers.remove(roomId)?.cancel();
+        _queues.remove(roomId);
+        releaseRoom(roomId, 'publish');
+      } else {
+        _armExpiry(roomId);
+      }
+    });
+  }
+
   void _dropQueue(int roomId, String why) {
+    _expiryTimers.remove(roomId)?.cancel();
     _drainTimers.remove(roomId)?.cancel();
     final q = _queues.remove(roomId);
     if (q != null && q.isNotEmpty) {
@@ -292,12 +334,16 @@ class PhoenixRealtimeAdapter implements QPushAdapter {
     _emitState();
   }
 
-  /// `results.url` hanya dipakai bila wss tanpa userinfo, query, fragment
-  /// (SPEC §2.1); selain itu jatuh ke `realtime_url`.
-  static String? _validGatewayUrl(Object? value) {
+  /// `results.url` dan `realtime_url` hanya dipakai bila wss tanpa userinfo,
+  /// query, fragment (SPEC §2.1); `results.url` yang ditolak jatuh ke
+  /// `realtime_url`, yang ditolak juga berarti tidak ada gateway.
+  String? _validGatewayUrl(Object? value) {
     if (value is! String) return null;
     final uri = Uri.tryParse(value);
-    if (uri == null || uri.scheme != 'wss' || uri.host.isEmpty) return null;
+    if (uri == null || uri.host.isEmpty) return null;
+    final okScheme =
+        uri.scheme == 'wss' || (allowInsecureGateway && uri.scheme == 'ws');
+    if (!okScheme) return null;
     if (uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment) return null;
     return value;
   }

@@ -12,6 +12,7 @@ import 'package:qiscus_chat_sdk/src/core.dart' show Storage;
 import 'package:qiscus_chat_sdk/src/core/phoenix.dart';
 import 'package:qiscus_chat_sdk/src/impls/mqtt-impls.dart';
 import 'package:qiscus_chat_sdk/src/realtime.dart';
+import 'package:qiscus_chat_sdk/src/realtime/phoenix_adapter.dart';
 
 import 'support/fake_phoenix.dart';
 import 'support/mqtt_broker.dart';
@@ -35,7 +36,10 @@ Map<String, Object?> configJson({String? transport, String? url}) => {
     };
 
 class Fixture {
-  Fixture(this.broker, {String? transport, String? url = 'ws://gw.test:4101'}) {
+  Fixture(this.broker,
+      {String? transport,
+      String? url = 'ws://gw.test:4101',
+      bool allowInsecure = true}) {
     sdk.storage
       ..appId = 'phoenix-test'
       ..brokerUrl = '127.0.0.1'
@@ -50,6 +54,7 @@ class Fixture {
       transport: gateway,
       random: FixedRandom(),
       configReloadDelay: () => Duration.zero,
+      allowInsecureGateway: allowInsecure,
     );
     sdk.dio.interceptors.add(InterceptorsWrapper(onRequest: (r, handler) {
       requests.add(r.path);
@@ -59,13 +64,13 @@ class Fixture {
         data = {
           'results': {
             'user': {
-              'email': 'me-id',
+              'email': loginUser,
               'username': 'me',
               'avatar_url': 'https://example.com/a.png',
               'last_comment_id': 0,
               'last_sync_event_id': 0,
               'extras': '{}',
-              'token': 'phoenix-user-token',
+              'token': loginToken,
             }
           }
         };
@@ -114,6 +119,8 @@ class Fixture {
   late final StreamSubscription<QError> errors;
   final subscriptions = <StreamSubscription<dynamic>>[];
   int socketTokens = 0;
+  String loginUser = 'me-id';
+  String loginToken = 'phoenix-user-token';
   int? socketTokenStatus;
   Map<String, Object?> nextConfig = configJson();
 
@@ -146,9 +153,12 @@ class Fixture {
   }
 }
 
-Future<Fixture> fixture({String? transport, String? url}) async {
+Future<Fixture> fixture(
+    {String? transport, String? url, bool allowInsecure = true}) async {
   final f = Fixture(await TestMqttBroker.start(),
-      transport: transport, url: url ?? 'ws://gw.test:4101');
+      transport: transport,
+      url: url ?? 'ws://gw.test:4101',
+      allowInsecure: allowInsecure);
   addTearDown(f.close);
   return f;
 }
@@ -238,6 +248,77 @@ void main() {
       expect(f.gateway.connects, isEmpty);
       expect(f.count('realtime_token'), 0);
     });
+  });
+
+  group('review fixes', () {
+    test('setUser(B) without clearUser reopens the socket for the new user',
+        () async {
+      final f = await fixture(transport: 'phoenix');
+      await f.login();
+      await waitFor(() => f.phoenixConnected);
+      f.sdk.subscribeChatRoom(_room());
+      await waitFor(() => f.gateway.last.joinedTopics.contains('room:1'));
+      final first = f.gateway.last;
+
+      f.loginUser = 'user-b';
+      f.loginToken = 'token-of-b';
+      await f.sdk.setUser(userId: 'user-b', userKey: 'k');
+      await waitFor(() => f.gateway.connections.length == 2);
+      await waitFor(() => f.gateway.last.joinedTopics.contains('user:me'));
+
+      expect(first.closed, isTrue, reason: 'old user socket is closed');
+      expect(f.gateway.last.uri.queryParameters['token'], 'sock-2');
+      expect(f.gateway.last.joinedTopics, isNot(contains('room:1')),
+          reason: "old user's room is forgotten");
+    });
+
+    test('setUser again for the same user keeps the socket', () async {
+      final f = await fixture(transport: 'phoenix');
+      await f.login();
+      await waitFor(() => f.phoenixConnected);
+      await f.login();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(f.gateway.connections, hasLength(1));
+    });
+
+    for (final url in [
+      'ws://gw.test:4101',
+      'http://gw.test',
+      'wss://user:pw@gw.test',
+      'wss://gw.test/?x=1',
+    ]) {
+      test('realtime_url $url is not used', () async {
+        final f =
+            await fixture(transport: 'phoenix', url: url, allowInsecure: false);
+        await f.login();
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(f.gateway.connects, isEmpty);
+        expect(f.count('realtime_token'), 0);
+      });
+    }
+
+    test('realtime_url wss:// is used', () async {
+      final f = await fixture(
+          transport: 'phoenix', url: 'wss://gw.test', allowInsecure: false);
+      await f.login();
+      await waitFor(() => f.phoenixConnected);
+      expect(f.gateway.connects.single.scheme, 'wss');
+    });
+
+    test('queued custom event for a room that never joins is dropped by TTL',
+        () async {
+      final f = await fixture(transport: 'phoenix');
+      f.gateway.rejectJoin.add('room:1');
+      await f.login();
+      await waitFor(() => f.phoenixConnected);
+      await f.sdk.publishCustomEvent(roomId: 1, payload: {'a': 1});
+      final adapter = f.sdk.coordinator.phoenixOrNull!;
+      await waitFor(() => adapter.roomSources(1).contains('publish'));
+      await Future<void>.delayed(PhoenixRealtimeAdapter.customEventTtl +
+          const Duration(milliseconds: 300));
+      expect(adapter.roomSources(1), isEmpty);
+      expect(adapter.client.desiredRooms, isNot(contains(1)));
+    }, timeout: const Timeout(Duration(seconds: 20)));
   });
 
   group('phoenix mode', () {

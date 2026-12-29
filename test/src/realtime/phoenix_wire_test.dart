@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qiscus_chat_sdk/src/core.dart';
@@ -34,7 +36,58 @@ class H {
   int roomFetches = 0;
 }
 
+class _PendingTransport implements PhoenixTransport {
+  final completers = <Completer<PhoenixConnection>>[];
+
+  @override
+  Future<PhoenixConnection> connect(Uri uri) {
+    final c = Completer<PhoenixConnection>();
+    completers.add(c);
+    return c.future;
+  }
+}
+
 void main() {
+  test('a socket that opens after the open timeout is closed', () {
+    fakeAsync((async) {
+      final transport = _PendingTransport();
+      final client = PhoenixRealtimeClient(
+        url: () => 'wss://gw.test',
+        fetchSocketToken: () async => 'tok',
+        fetchRoomToken: (id) async => 'room-tok',
+        transport: transport,
+        random: FixedRandom(),
+      );
+      client.start();
+      async.flushMicrotasks();
+      expect(transport.completers, hasLength(1));
+      async.elapse(const Duration(seconds: 11)); // openTimeout 10 s
+      final late = FakePhoenixConnection(
+          Uri.parse('wss://gw.test'), FakePhoenixTransport());
+      transport.completers.first.complete(late);
+      async.flushMicrotasks();
+      expect(late.closed, isTrue);
+      client.dispose();
+    });
+  });
+
+  test('a client without a usable url does not connect', () {
+    fakeAsync((async) {
+      final transport = FakePhoenixTransport();
+      final client = PhoenixRealtimeClient(
+        url: () => '',
+        fetchSocketToken: () async => 'tok',
+        fetchRoomToken: (id) async => 'room-tok',
+        transport: transport,
+        random: FixedRandom(),
+      );
+      client.start();
+      async.elapse(const Duration(seconds: 30));
+      expect(transport.connects, isEmpty);
+      client.dispose();
+    });
+  });
+
   group('presence and custom events', () {
     test('presence joins one at a time: the next waits for the current one',
         () {

@@ -73,8 +73,10 @@ class QiscusSDK with QRealtimeService implements IQiscusSDK {
     Random? random,
     Duration? heartbeat,
     Duration Function()? configReloadDelay,
+    bool allowInsecureGateway = false,
   }) {
     coordinator.debugConfigure(
+      allowInsecureGateway: allowInsecureGateway,
       transport: transport,
       random: random,
       heartbeat: heartbeat,

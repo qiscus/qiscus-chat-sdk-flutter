@@ -70,6 +70,10 @@ class RealtimeCoordinator {
   PhoenixTransport _transport = const WebSocketPhoenixTransport();
   Random? _random;
   Duration _heartbeat = const Duration(seconds: 30);
+  bool _allowInsecureGateway = false;
+
+  /// `userId|token` yang dipakai saat push adapter terakhir dimulai.
+  String? _startedIdentity;
   Duration Function() _configReloadDelay =
       () => Duration(milliseconds: Random().nextInt(5000));
 
@@ -81,7 +85,10 @@ class RealtimeCoordinator {
     Random? random,
     Duration? heartbeat,
     Duration Function()? configReloadDelay,
+    bool? allowInsecureGateway,
   }) {
+    if (allowInsecureGateway != null)
+      _allowInsecureGateway = allowInsecureGateway;
     if (transport != null) _transport = transport;
     if (random != null) _random = random;
     if (heartbeat != null) _heartbeat = heartbeat;
@@ -146,6 +153,7 @@ class RealtimeCoordinator {
       transport: _transport,
       random: _random,
       heartbeat: _heartbeat,
+      allowInsecureGateway: _allowInsecureGateway,
     );
     adapter.onResync.listen((_) => sync.syncNow().ignore());
     adapter.onConfigReloadNeeded.listen((_) => scheduleConfigReload());
@@ -276,6 +284,19 @@ class RealtimeCoordinator {
 
   /// Dipanggil setelah login (`setUser`).
   void onLogin() {
+    // `setUser(B)` tanpa `clearUser()`: socket, room dan watch milik user lama
+    // tidak boleh dipakai sesi baru (SPEC L11/D15). Phoenix berhenti bersih
+    // lalu dimulai ulang di bawah dengan token user baru.
+    final identity = '${storage.userId}|${storage.token}';
+    final previous = _startedIdentity;
+    _startedIdentity = identity;
+    if (previous != null && previous != identity) {
+      _log('user or token changed; reopening realtime');
+      _openRooms.clear();
+      _presenceWatches.clear();
+      _presenceOnMqtt.clear();
+      _phoenix?.stop().ignore();
+    }
     _apply(startNew: false);
     for (final adapter in _pushAdapters.toList()) {
       _start(adapter);
@@ -286,6 +307,7 @@ class RealtimeCoordinator {
   Future<void> onLogout() async {
     _configReloadTimer?.cancel();
     _configReloadTimer = null;
+    _startedIdentity = null;
     _openRooms.clear();
     for (final id in _customSubs.keys.toList()) {
       _dropCustomSub(id);

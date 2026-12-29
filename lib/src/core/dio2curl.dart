@@ -19,7 +19,8 @@ String dio2curl(RequestOptions requestOption) {
           qp.add('${entry.key}[]=$item');
         }
       } else {
-        qp.add('${entry.key}=${entry.value}');
+        qp.add(
+            '${entry.key}=${Logger.isSensitiveKey(entry.key) ? '***' : entry.value}');
       }
     }
     if (qp.isNotEmpty) {
@@ -31,13 +32,15 @@ String dio2curl(RequestOptions requestOption) {
 
   // Include headers
   for (var key in requestOption.headers.keys) {
-    curl += ' -H \'$key: ${requestOption.headers[key]}\'';
+    final value =
+        Logger.isSensitiveKey(key) ? '***' : requestOption.headers[key];
+    curl += ' -H \'$key: $value\'';
   }
 
   // Include data if there is data
   if (requestOption.data != null &&
       (requestOption.data is Map && (requestOption.data as Map).isNotEmpty)) {
-    curl += ' --data-binary \'${requestOption.data}\'';
+    curl += ' --data-binary \'${Logger.redactValue(requestOption.data)}\'';
   }
 
   // curl += ' --insecure'; //bypass https verification
